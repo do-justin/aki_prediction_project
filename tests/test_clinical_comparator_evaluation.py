@@ -43,13 +43,13 @@ def study_inputs():
     rows = []
     values = {
         "asa": [2, 3, 2, 4, 1, 1],
-        "sim_aki": [0.04, 0.17, 0.08, None, 0.1, 0.01],
+        "spark": [4, 25.5, 8, None, 12, 1],
         "sas": [4, 8, 5, 7, 9, None],
     }
     for comparator, raw_scores in values.items():
         for case, patient, score in zip(case_ids, patients, raw_scores, strict=True):
             risk = 10 - score if comparator == "sas" and score is not None else score
-            positive = None if score is None else risk >= {"asa": 3, "sim_aki": 0.1, "sas": 3}[comparator]
+            positive = None if score is None or comparator == "spark" else risk >= 3
             rows.append({
                 "caseid": case, "subjectid": patient, "comparator": comparator,
                 "status": "missing" if score is None else "available",
@@ -62,30 +62,49 @@ def study_inputs():
 def test_matched_metrics_patient_draws_and_fixed_thresholds(study_inputs):
     scope, scores, predictions = study_inputs
     metrics, deltas, coverage = evaluate_scope(scope, scores, predictions, n_bootstrap=25)
-    assert len(metrics) == 40
-    assert len(deltas) == 72
-    assert len(coverage) == 4
-    sim = coverage[(coverage.outcome == "any_aki") & (coverage.comparator == "sim_aki")].iloc[0]
-    assert (sim.n_operations, sim.n_patients, sim.n_events, sim.n_event_patients) == (5, 4, 1, 1)
-    assert (sim.n_source_operations, sim.n_source_patients, sim.n_source_events, sim.n_source_event_patients) == (6, 5, 2, 2)
-    assert sim.retained_fraction == pytest.approx(5 / 6)
-    assert json.loads(sim.excluded_reasons) == {"invalid_x": 1, "missing_y": 1}
+    assert len(metrics) == 50
+    assert len(deltas) == 90
+    assert len(coverage) == 5
+    spark = coverage[(coverage.outcome == "any_aki") & (coverage.comparator == "spark")].iloc[0]
+    assert (spark.n_operations, spark.n_patients, spark.n_events, spark.n_event_patients) == (5, 4, 1, 1)
+    assert (spark.n_source_operations, spark.n_source_patients, spark.n_source_events, spark.n_source_event_patients) == (6, 5, 2, 2)
+    assert spark.retained_fraction == pytest.approx(5 / 6)
+    assert json.loads(spark.excluded_reasons) == {"invalid_x": 1, "missing_y": 1}
 
     clinical = metrics[metrics.model_type.eq("clinical_score")]
-    assert clinical.loc[clinical.comparator.ne("sim_aki"), "brier"].isna().all()
-    assert clinical.loc[clinical.comparator.eq("sim_aki"), "brier"].notna().all()
-    sas = clinical[clinical.comparator.eq("sas")].iloc[0]
-    assert (sas.tp, sas.fp, sas.tn, sas.fn, sas.threshold) == (2, 1, 2, 0, 7)
+    assert spark.prevalence == pytest.approx(1 / 5)
+    assert spark.source_prevalence == pytest.approx(2 / 6)
+    assert clinical.brier.isna().all()
+    assert clinical[["full_ap", "full_auroc", "matched_minus_full_ap", "matched_minus_full_auroc"]].isna().all().all()
+    spark_clinical = clinical[clinical.comparator.eq("spark")].iloc[0]
+    assert spark_clinical.threshold_policy == "not_applicable"
+    assert spark_clinical[
+        ["threshold", "sensitivity", "specificity", "precision", "f1", "accuracy", "npv", "tn", "fp", "fn", "tp"]
+    ].isna().all()
+    assert spark_clinical.ap == 1.0
+    assert spark_clinical.auroc == 1.0
+    sas = clinical[clinical.comparator.eq("sas")].set_index("outcome")
+    icu = sas.loc["icu_admission"]
+    assert (icu.tp, icu.fp, icu.tn, icu.fn, icu.threshold, icu.threshold_policy) == (2, 1, 2, 0, 7, "sas_le_7")
+    aki = sas.loc["any_aki"]
+    assert (aki.tp, aki.fp, aki.tn, aki.fn, aki.threshold, aki.threshold_policy) == (0, 1, 2, 2, 5, "sas_lt_5")
 
-    same_subset = metrics[(metrics.outcome == "any_aki") & (metrics.comparator == "sim_aki")]
+    same_subset = metrics[(metrics.outcome == "any_aki") & (metrics.comparator == "spark")]
     assert same_subset.bootstrap_draw_sha256.nunique() == 1
     ml = same_subset[same_subset.model_type.eq("xgboost")].iloc[0]
     assert (ml.tp, ml.fp, ml.tn, ml.fn) == (0, 2, 2, 1)
-    delta = deltas[(deltas.outcome == "any_aki") & (deltas.comparator == "sim_aki") & (deltas.metric == "ap")]
+    assert ml.brier > 0
+    assert ml.full_ap == pytest.approx((1 / 3 + 2 / 4) / 2)
+    assert ml.full_auroc == pytest.approx(0.5)
+    assert ml.matched_minus_full_ap == pytest.approx(ml.ap - ml.full_ap)
+    assert ml.matched_minus_full_auroc == pytest.approx(ml.auroc - ml.full_auroc)
+    delta = deltas[(deltas.outcome == "any_aki") & (deltas.comparator == "spark") & (deltas.metric == "ap")]
     assert delta.n_bootstrap_valid.eq(same_subset.iloc[0].ap_n_bootstrap_valid).all()
     assert delta.bootstrap_draw_sha256.eq(ml.bootstrap_draw_sha256).all()
-    sim_ap = same_subset.loc[same_subset.model_type.eq("clinical_score"), "ap"].item()
-    np.testing.assert_allclose(delta.delta, ml.ap - sim_ap)
+    spark_ap = same_subset.loc[same_subset.model_type.eq("clinical_score"), "ap"].item()
+    np.testing.assert_allclose(delta.delta, ml.ap - spark_ap)
+    # SAS can also be supplied with only its shared raw/ranking scores.
+    scores.loc[scores.comparator.eq("sas"), "positive"] = None
     regenerated = evaluate_scope(scope, scores.iloc[::-1], dict(reversed(list(predictions.items()))), n_bootstrap=25)
     for actual, expected in zip(regenerated, (metrics, deltas, coverage), strict=True):
         pd.testing.assert_frame_equal(actual, expected)
@@ -111,7 +130,13 @@ def test_bootstrap_rank_matches_sklearn_with_ties_and_cluster_multiplicities():
 
 @pytest.mark.parametrize(
     "change,error",
-    [("duplicate", "one score row"), ("wrong_patient", "Score patients differ"), ("wrong_class", "fixed classification")],
+    [
+        ("duplicate", "one score row"),
+        ("wrong_patient", "Score patients differ"),
+        ("wrong_asa_class", "fixed classification"),
+        ("wrong_sas_direction", "Score orientation"),
+        ("fake_spark_class", "fixed classification"),
+    ],
 )
 def test_rejects_mismatched_scores(study_inputs, change, error):
     scope, scores, predictions = study_inputs
@@ -119,8 +144,13 @@ def test_rejects_mismatched_scores(study_inputs, change, error):
         scores = pd.concat([scores, scores.iloc[[0]]], ignore_index=True)
     elif change == "wrong_patient":
         scores.loc[scores.index[0], "subjectid"] = 201
-    else:
+    elif change == "wrong_asa_class":
         scores.loc[scores.comparator.eq("asa") & scores.score.eq(3), "positive"] = 0
+    elif change == "wrong_sas_direction":
+        mask = scores.comparator.eq("sas")
+        scores.loc[mask, "risk_score"] = scores.loc[mask, "score"]
+    else:
+        scores.loc[scores.comparator.eq("spark") & scores.score.notna(), "positive"] = 0
     with pytest.raises(ValueError, match=error):
         evaluate_scope(scope, scores, predictions, n_bootstrap=4)
 
@@ -142,14 +172,31 @@ def test_rejects_saved_predictions_with_fold_disagreement(study_inputs):
 def test_unavailable_and_single_class_comparators_are_reported(study_inputs):
     scope, scores, predictions = study_inputs
     scores.loc[scores.comparator.eq("sas"), "status"] = "missing"
-    scores.loc[scores.comparator.eq("sim_aki") & scores.caseid.isin([2, 4]), "status"] = "missing"
+    scores.loc[scores.comparator.eq("spark") & scores.caseid.isin([2, 4]), "status"] = "missing"
     metrics, deltas, coverage = evaluate_scope(scope, scores, predictions, n_bootstrap=4)
-    assert coverage.loc[coverage.comparator.eq("sas"), "status"].item() == "unavailable"
-    assert coverage.loc[coverage.comparator.eq("sim_aki"), "status"].item() == "single_class"
+    assert coverage.loc[coverage.comparator.eq("sas"), "status"].tolist() == ["unavailable", "unavailable"]
+    assert coverage.loc[coverage.comparator.eq("spark"), "status"].item() == "single_class"
     assert not metrics.comparator.eq("sas").any()
-    sim_deltas = deltas[deltas.comparator.eq("sim_aki")]
-    assert sim_deltas.delta.isna().all()
-    assert sim_deltas.n_bootstrap_valid.eq(0).all()
+    spark_deltas = deltas[deltas.comparator.eq("spark")]
+    assert spark_deltas.delta.isna().all()
+    assert spark_deltas.n_bootstrap_valid.eq(0).all()
+
+
+def test_broader_icu_accepts_only_asa_and_sas(study_inputs):
+    _, scores, predictions = study_inputs
+    scope = "icu_waveform_sensitivity"
+    icu_predictions = {
+        key: replace(prediction, cohort_scope=scope)
+        for key, prediction in predictions.items() if key[1] == "icu_admission"
+    }
+    metrics, deltas, coverage = evaluate_scope(
+        scope, scores[scores.comparator.ne("spark")], icu_predictions, n_bootstrap=4,
+    )
+    for result in (metrics, deltas, coverage):
+        assert set(result.outcome) == {"icu_admission"}
+        assert set(result.comparator) == {"asa", "sas"}
+    with pytest.raises(ValueError, match="one score row"):
+        evaluate_scope(scope, scores, icu_predictions, n_bootstrap=4)
 
 
 def test_scope_unavailable_before_loading_any_predictions(tmp_path, monkeypatch):

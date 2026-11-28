@@ -1,92 +1,122 @@
-# VitalDB clinical comparator protocol v2
+# VitalDB clinical comparator protocol v3
 
-This supplemental analysis benchmarks three clinical instruments against saved
-five-waveform model predictions. The whole-operation comparisons use the
+This supplemental analysis benchmarks established clinical instruments against
+saved five-waveform model predictions. The whole-operation comparisons use the
 shared cohort for any AKI and ICU admission. The broader waveform-qualified
 ICU cohort provides a sensitivity analysis. [Methods](../METHODS.md) defines
 the labels, scopes and nested validation.
 
-## Sources and prediction time
-
-| Score | VitalDB inputs | Published definitions and analysis choices |
+| Comparator | Outcomes | Discrimination and fixed operating points |
 | --- | --- | --- |
-| ASA physical status | Raw `asa` before surgery | Ordinal class I–IV for AP/AUROC, positive at ≥III. Emergency status is separate. Invalid or missing class is unavailable. |
-| SIM-AKI | `age`, `sex`, `asa`, `preop_dm`, `emop`, `preop_hb`, `preop_alb`, `preop_cr`, `intraop_rbc`, `opstart`, `opend`, and the procedure mapping | Use the published PI1 and PI2 with the no-AKI logit fixed at zero. The two AKI probabilities from a single softmax sum to the any-AKI prediction. Risk groups are <2%, 2% to <10%, and ≥10% on the unrounded probability. |
-| Surgical Apgar Score | Native `Solar8000/HR`, `Solar8000/ART_MBP`, `Solar8000/NIBP_MBP`, operation bounds and `intraop_ebl` | Use the published point components with fractional medians scored on continuous intervals. Use `10 − SAS` for AP/AUROC and SAS ≤7 for classification. |
+| ASA physical status | Any AKI and ICU admission | Recorded preoperative ASA I–IV as an ordinal score. Positive at ASA ≥III for both outcomes. |
+| Numeric Surgical Apgar Score | Any AKI and ICU admission | The same operation-level score supplies `10 − SAS` for both discrimination analyses. The AKI cutoff is SAS <5. The ICU cutoff is SAS ≤7. |
+| Adapted SPARK index (9 components) | Any AKI | Raw sum of the nine observed components at operation completion. Discrimination only. |
 
-**SIM-AKI.** Table 2 and the final equations specify all coefficients,
-hypoalbuminemia at <3.5 g/dL, and eGFR categories. Use 30 to <45, 45 to <60,
-and ≥60 mL/min/1.73 m². The main article leaves the anemia cutoff and CKD-EPI
-version unspecified. The supplement link and public Shiny calculator did not
-provide independently verifiable definitions in the source review. Use the
-documented VitalDB adaptations of preoperative hemoglobin <13 g/dL for recorded
-male sex and <12 g/dL for recorded female sex (nonpregnant reference), and the
-race-free CKD-EPI 2021 creatinine equation. Treat the sex and age inputs as
-recorded. An age recorded as `>89` is unavailable for the continuous equation.
-Interpret RBC units >0 as transfused and recorded zero as no transfusion.
-Missing or invalid amounts remain unavailable. Use positive operative duration
-`(opend - opstart) / 3600` in hours.
+SIM-AKI was retired from the manuscript registry based on its outcome-blinded
+57.0% scorable coverage and the burden and uncertainty of indication and
+procedure-extent adjudication. The [archived protocol](../archive/docs/vitaldb-clinical-comparators-sim-aki-v2.md)
+and commit `000f944` preserve its implementation, tests, and reproduction
+commands. Its frozen `vitaldb-clinical-comparators-v1` and
+`vitaldb-clinical-comparators-v2` study roots retain the prior audits. The
+current analysis uses the longstanding named renal exclusions only.
 
-Restrict SIM-AKI to adults with scorable inputs and demonstrable major
-noncardiac operations. Exclude definite nephrectomy, kidney transplantation,
-baseline dialysis, creatinine ≥2 mg/dL, and eGFR <30. Unknown dialysis status
-is recorded separately because VitalDB lacks a complete baseline dialysis
-field. Retain repeated operations and the study's existing 72-hour
-ascertainment rules. The source used the first operation per patient, excluded
-early deaths, and targeted any AKI within seven days. The SNUH validation
-period spans VitalDB collection, so the degree of cohort overlap is unknown.
+## Adapted SPARK index
 
-The versioned procedure mapping uses `dx`, `opname`, and contextual
-`optype`, `approach`, and `department`. Cancer surgery requires an operative
-indication of confirmed or suspected malignancy. VitalDB's recorded diagnosis
-has no verified assignment timestamp and serves as a proxy for the operative
-indication. Major abdominal surgery requires intraperitoneal access and organ
-resection. The v2 dictionary uses reviewed procedure names and anatomically
-corroborated indications. An exact thoracic metastasectomy can corroborate an
-active malignancy recorded at a distant primary site. A named
-pancreaticoduodenectomy can corroborate an explicitly duodenal malignancy
-because that operation includes duodenal resection. Generic nodules, ambiguous
-operation extent, and conflicts remain unknown.
+Figure 4 of Park et al. supplies the component weights. Supplemental Method 1
+and Table 5 confirm the laboratory definitions, creatinine-based CKD-EPI, and
+continuous duration. The [authors’ calculator](https://github.com/SNUHnephrology/postop/blob/d740a2968317361b2f878bbc7ccd5996df52e355/src/App.tsx)
+multiplies fractional hours by five and uses CKD-EPI 2009 creatinine constants.
+We use its non-Black form for compatibility with the original Korean cohorts,
+with numerical eGFR evaluated before display rounding. The original study
+reported c-statistics of 0.81 in discovery and 0.72 in validation when
+substituting actual duration for expected duration. The substitution here
+makes this an end-of-operation benchmark.
 
-The review queue prioritizes cases where the procedure mapping is the only
-barrier to scoring. Review those records using dated preoperative indications
-or operative reports before consulting outcomes. The v1 audit remains
-available under its original study root and commit `53715cd`. Use a separate
-root for each frozen mapping revision.
+| Component | VitalDB source | Published points |
+| --- | --- | --- |
+| Age | `age` in years | <40 gives 0, 40–<60 gives 6, 60–<80 gives 9, ≥80 gives 13 |
+| Sex | `sex` | Female 0, male 8 |
+| Actual operative duration | `(opend - opstart) / 3600` | Five points per hour, retaining fractional hours |
+| Emergency surgery | `emop` | 7 if present |
+| Diabetes | `preop_dm` | 4 if present |
+| Baseline eGFR | CKD-EPI 2009 from `preop_cr` in mg/dL, age and sex | ≥60 gives 0, 45–<60 gives 8, 30–<45 gives 15, 15–<30 gives 22 |
+| Hypoalbuminemia | `preop_alb` in g/dL | 8 for <3.5 |
+| Anemia | `preop_hb` in g/dL | 4 for <12 in females or <13 in males |
+| Hyponatremia | `preop_na` in mmol/L | 3 for <135 |
 
-**Surgical Apgar.** Use recorded EBL in mL, retaining documented zero and
-excluding missing, negative and nonfinite amounts. Use original scalar
-observations relative to the native case-start EVENT clock within
-`[opstart, opend)`. Retain HR 20–200 bpm and MAP 25–180 mmHg. Compute medians
-within consecutive, operation-anchored 300-second bins, including the
-observed portion of the last bin. Use arterial MAP where valid samples exist
-in the bin, then cuff MAP. The native monitor repeats its last cuff MAP.
-Identify new cuff readings before cropping from a changed value or a gap
-longer than 10 seconds, following the VitalDB metrology analysis. This
-limits held-value overcounting and can miss an unchanged repeat cuff cycle.
-Duplicate timestamps count once and conflicting values at a timestamp are
-discarded. The minimum usable median for each
-measure requires at least two distinct usable timestamps across the case.
-Record sampling cadence, source mix, artifacts and coverage separately.
+The adapted score is the sum of these nine points. Use measured values as
+recorded and leave incomplete or invalid retained predictors unavailable.
+VitalDB's age of `>89` identifies the oldest age category but leaves numeric
+age unavailable for eGFR. The original study selected its latest available
+preoperative laboratory results from a three-month window. The VitalDB
+clinical-table values serve as the preoperative measures here.
 
-EBL points are 3 through 100 mL, 2 through 600, 1 through 1,000, and 0 above
-1,000. MAP points are 0 below 40 mmHg, 1 from 40 to <55, 2 from 55 to <70, and
-3 from 70. HR points are 4 through 55 bpm, 3 through 65, 2 through 75, 1 through
-85, and 0 above 85. The native release has no adjudicated pathological
-bradyarrhythmia data for applying the original rhythm exception. The output
-is a numeric Surgical Apgar approximation. VitalDB supplies intraoperative EBL
-and RBC case totals without time-stamped administration records for these
-fields. Availability at the exact operative cutoff is unverified. Interpret
-both end-of-operation estimates as retrospective benchmarks.
+Preoperative dipstick albuminuria and RAAS inhibitor use are structurally
+unavailable and contribute six points each to the complete index. Conditional
+on the observed definitions and duration substitution, the hypothetical full
+score ranges from the observed sum to the observed sum plus 12. Store both
+bounds and record whether both land in the same original class (edges 20, 40,
+and 60). At the 40-point boundary, a lower bound ≥40 is definite at or above
+40, an upper bound <40 is definite below 40, and all others are indeterminate.
+These scenarios describe uncertainty from the two omitted components. The
+adapted sum has no binary operating point, clinical risk category, or
+probability mapping.
 
-## Reproduction
+### Eligibility reconstruction
 
-Run from the comparator worktree with the locked native environment. All
-outputs, including case-level scores and the procedure review queue, belong
-in the separate study root on the research volume.
+Apply SPARK-specific screening to the matched AKI subset. Restrict to adults
+in the original surgical departments. General surgery, gynecology, and
+urology are represented in VitalDB. Thoracic surgery is outside the source
+department categories. Require actual operative duration of at least one hour.
+Exclude named nephrectomy or kidney transplant, known baseline dialysis,
+explicit deceased-donor procurement, preoperative creatinine ≥4 mg/dL and
+eGFR <15 mL/min/1.73 m².
+
+VitalDB provides limited donor and dialysis histories. A record that passes
+the observable screen can have unascertained source criteria. The audit
+reports these separately from a missing observable eligibility field. We
+retain repeat operations and the existing 72-hour creatinine outcome. The
+original study used the first operation, excluded recent preoperative
+creatinine increases, and followed postoperative creatinine for up to two
+weeks. We lack comparable complete preoperative trajectories and use the
+existing study's baseline measurement and outcome ascertainment. These
+differences and the omitted predictors limit inference to the adapted
+instrument on the matched VitalDB subset.
+
+## Surgical Apgar and ASA
+
+Use the recorded ASA class I–IV and keep emergency status separate. Missing
+or invalid class remains unavailable.
+
+For SAS, use recorded EBL in mL, retaining documented zero and excluding
+missing, negative and nonfinite amounts. Use the verified native
+`Solar8000/HR`, `Solar8000/ART_MBP` and `Solar8000/NIBP_MBP` observations
+relative to the case-start EVENT clock in `[opstart, opend)`. Retain HR
+20–200 bpm and MAP 25–180 mmHg. Calculate the nadir of observed medians from
+operation-anchored five-minute bins, including the observed portion of the
+last bin. Prefer arterial MAP within a bin. Use cuff MAP for bins without
+valid arterial observations. Detect new cuff readings before cropping from a
+changed value or a gap longer than 10 seconds. Duplicate timestamps count
+once and conflicting values at a timestamp are discarded. Require at least
+two distinct usable timestamps for each operative measure. Preserve the
+existing component cut points, artifact checks, and missingness policies.
+
+The native data lack adjudicated pathological bradyarrhythmias, so SAS is a
+numeric approximation. EBL is a recorded case summary with uncertain
+availability at the exact end of surgery. SAS <5 was associated with AKI in
+emergency abdominal or cerebral surgery, and the radical cystectomy study
+also linked low SAS and AKI. SAS ≤7 is supported by consensus guidance for
+elective major abdominal surgery. Use these as population-specific published
+operating points for supplemental comparisons.
+
+## Reproduction and reporting
+
+Run from the comparator checkout with the locked native environment. Use the
+new study root and keep all case-level artifacts on the research volume.
 
 ```bash
 source "$HOME/miniforge3/etc/profile.d/conda.sh"
+conda activate aki_prediction_project
 conda activate aki_prediction_project_vitaldb_offline
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 export AKI_VITALDB_INVENTORY=/media/volume/catch22/projects/aki_prediction_project/data/vitaldb-1.0.0.inventory.json
@@ -94,46 +124,44 @@ studies=/media/volume/catch22/data/aki_prediction_project/studies
 comparator_args=(
   --study-root "$studies/eeg-vitaldb-native-amplitude-harmonized-v1"
   --raw-dir /media/volume/catch22/projects/aki_prediction_project/data/raw
-  --output-root "$studies/vitaldb-clinical-comparators-v2"
+  --output-root "$studies/vitaldb-clinical-comparators-v3"
 )
 python -B -m results_recreation.clinical_comparators audit "${comparator_args[@]}"
 python -B -m results_recreation.clinical_comparators score "${comparator_args[@]}"
 python -B -m results_recreation.clinical_comparators evaluate "${comparator_args[@]}"
 ```
 
-- `audit` reads the confirmed roster and whitelisted predictors and samples
-  native tracks across source combinations and operative durations. Review
-  `feasibility.json`, `procedure_review.csv`, `native_smoke.json` and the
-  full ASA and SIM-AKI extract in `tabular_scores.csv`.
-  `protocol.json` records the coefficients, thresholds, frozen specification
-  and source identities, and the checksums of the audit outputs.
-- `score` writes `scores.csv` and `score_manifest.json` with availability
-  and QC. An interrupted extraction resumes from the protocol-bound SQLite
-  checkpoint. Use `--limit-cases 12` for a bounded smoke. The next full run
-  can reuse the checkpoint. A bounded extract is incomplete for evaluation.
+- `audit` reads the confirmed roster and whitelisted inputs. It freezes the
+  protocol, tabular scores, and blinded availability, eligibility, score
+  distribution, ties, and class-boundary analysis in `feasibility.json`.
+  Native smoke checks use a bounded case sample.
+- `score` writes `scores.csv` and `score_manifest.json`. Its resumable
+  operation-level checkpoint stores one SAS extraction for both outcomes.
+  Use `--limit-cases 12` for an isolated smoke. A bounded run remains
+  incomplete for evaluation.
 - `evaluate` validates each definitive native amplitude-harmonized scope
-  and its comparison inventory, aligns case, patient, label and fold
-  identities, and uses saved calibrated probabilities and class labels.
-  It reports model-minus-score AP and AUROC with nominal 95% percentile
-  intervals from 5,000 shared, unstratified patient-cluster draws (seed 0).
-  Each pair uses exactly the scorable operations for that comparator. Raw
-  ASA and SAS probability metrics are inapplicable. SIM-AKI Brier score
-  describes transfer to the 72-hour label. The fixed thresholds are research
-  operating points for observed outcomes.
-- The evaluation exports `metrics.csv`, `paired_comparisons.csv`,
+  and comparison inventory and aligns case, patient, label and outer-fold
+  identities. It reports AP, AUROC and paired model-minus-comparator
+  differences from 5,000 shared, unstratified patient-cluster draws (seed 0).
+  Every comparison uses the same operations for the clinical score and ML
+  configurations. Report matched and original cohort prevalence and ML AP
+  and AUROC to describe selection. Use saved ML classifications and the
+  fixed ASA and SAS cutoffs for binary performance.
+- The evaluation produces `metrics.csv`, `paired_comparisons.csv`,
   `matched_coverage.csv`, a Word supplement, manuscript text and provenance
   in `evaluation_manifest.json`. Exit status 2 identifies pending scopes.
-  Valid scopes can be reported while another scope is pending. Scientific
-  and integrity failures return status 1.
+  Valid scopes can be reported while another scope is pending. Integrity
+  failures or incomplete extraction return status 1.
 
 ## References
 
-1. [Sim et al. SIM-AKI development and validation, Table 2 and equations](https://pmc.ncbi.nlm.nih.gov/articles/PMC13429003/).
-2. [WHO adult hemoglobin thresholds, Table 1](https://iris.who.int/bitstream/handle/10665/85839/WHO_NMH_NHD_MNM_11.1_eng.pdf).
-3. [Gawande et al. Original Surgical Apgar Score](https://pubmed.ncbi.nlm.nih.gov/17254923/).
-4. [Regenbogen et al. SAS validation and electronic-record extraction](https://jamanetwork.com/journals/jamasurgery/fullarticle/404409).
-5. [Lavezzo et al. ASA and SAS operating points in postoperative ICU planning](https://pmc.ncbi.nlm.nih.gov/articles/PMC11995668/).
-6. [VitalDB parameter definitions](https://vitaldb.net/docs/?documentId=OpenDataset/Overview.md) and [PhysioNet release](https://physionet.org/content/vitaldb/1.0.0/).
-7. [VitalDB metrology atlas cuff measurement analysis and open implementation](https://vitaldb.metrology-atlas.org/examples/cuff-vs-arterial.html).
-8. [NCI description of the organs resected during pancreaticoduodenectomy](https://www.cancer.gov/publications/dictionaries/cancer-terms/def/whipple-procedure).
-9. [NCI definition of metastasectomy](https://www.cancer.gov/publications/dictionaries/cancer-terms/def/metastasectomy).
+1. [Park et al. SPARK development and validation, Figure 4](https://pmc.ncbi.nlm.nih.gov/articles/PMC6317608/).
+2. [Park et al. SPARK supplemental methods and coefficient tables](https://cdn-links.lww.com/permalink/jsn/d/jsn_30_1_2022_12_08_park_2018070757_sdc1.pdf).
+3. [Nishimoto et al. independent SPARK validation](https://doi.org/10.1001/jamanetworkopen.2021.27362).
+4. [Gawande et al. original Surgical Apgar Score](https://pubmed.ncbi.nlm.nih.gov/17254923/).
+5. [Regenbogen et al. electronic-record SAS extraction](https://jamanetwork.com/journals/jamasurgery/fullarticle/404409).
+6. [Toyonaga et al. SAS and AKI after emergency surgery](https://pubmed.ncbi.nlm.nih.gov/28849594/).
+7. [Lone et al. SAS and AKI after radical cystectomy](https://doi.org/10.1016/j.urolonc.2021.09.006).
+8. [Lavezzo et al. postoperative ICU consensus](https://pmc.ncbi.nlm.nih.gov/articles/PMC11995668/).
+9. [VitalDB parameter definitions](https://vitaldb.net/docs/?documentId=OpenDataset/Overview.md) and [PhysioNet release](https://physionet.org/content/vitaldb/1.0.0/).
+10. [VitalDB metrology atlas cuff measurement analysis and implementation](https://vitaldb.metrology-atlas.org/examples/cuff-vs-arterial.html).

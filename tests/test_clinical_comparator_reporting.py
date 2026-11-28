@@ -1,0 +1,65 @@
+from docx import Document
+import pandas as pd
+
+from reporting.clinical_comparators import write_supplement
+
+
+def test_report_displays_paired_discrimination_and_only_applicable_operating_points(tmp_path):
+    estimates = {
+        "ap": 0.380, "ap_ci_lower": 0.300, "ap_ci_upper": 0.460,
+        "auroc": 0.670, "auroc_ci_lower": 0.600, "auroc_ci_upper": 0.720,
+    }
+    fixed_metrics = dict(sensitivity=0.500, specificity=0.800, precision=0.400, f1=0.440, accuracy=0.770)
+    metrics, deltas, coverage = [], [], []
+    for outcome, comparator, policy in (
+        ("any_aki", "sas", "sas_lt_5"),
+        ("icu_admission", "sas", "sas_le_7"),
+        ("any_aki", "spark", "not_applicable"),
+    ):
+        panel = dict(cohort_scope="main_shared", outcome=outcome, comparator=comparator)
+        coverage.append({
+            **panel, "n_operations": 40, "n_patients": 34, "n_events": 6, "n_event_patients": 5,
+            "prevalence": 0.15, "source_prevalence": 0.20, "n_source_operations": 50, "retained_fraction": 0.80,
+        })
+        metrics += [
+            {**panel, **estimates, **(fixed_metrics if comparator != "spark" else {}),
+             "model_type": "clinical_score", "feature_set": comparator, "threshold_policy": policy},
+            {**panel, **estimates, **fixed_metrics, "model_type": "lr", "feature_set": "preop_and_all_five",
+             "threshold_policy": "fold_specific", "matched_minus_full_ap": 0.030, "matched_minus_full_auroc": -0.040},
+        ]
+        deltas += [
+            {**panel, "model_type": "lr", "feature_set": "preop_and_all_five",
+             "metric": "ap", "delta": 0.060, "ci_lower": -0.020, "ci_upper": 0.140},
+            {**panel, "model_type": "lr", "feature_set": "preop_and_all_five",
+             "metric": "auroc", "delta": 0.070, "ci_lower": 0.010, "ci_upper": 0.160},
+        ]
+    coverage.append({
+        "cohort_scope": "icu_waveform_sensitivity", "outcome": "icu_admission", "comparator": "asa",
+        "n_source_operations": 100, "n_operations": 0,
+    })
+    pd.DataFrame(metrics).to_csv(tmp_path / "metrics.csv", index=False)
+    pd.DataFrame(deltas).to_csv(tmp_path / "paired_comparisons.csv", index=False)
+    pd.DataFrame(coverage).to_csv(tmp_path / "matched_coverage.csv", index=False)
+
+    docx_path, manuscript_path = write_supplement(tmp_path)
+    supplement = Document(docx_path)
+    paragraphs = "\n".join(paragraph.text for paragraph in supplement.paragraphs)
+    assert len(supplement.tables) == 5
+    assert [table.cell(0, 2).text for table in supplement.tables] == [
+        "AP (95% CI)", "Sensitivity", "AP (95% CI)", "Sensitivity", "AP (95% CI)",
+    ]
+    assert supplement.tables[-1].cell(2, 4).text == "+0.060 (-0.020 to 0.140)"
+    assert supplement.tables[-1].cell(2, 5).text == "+0.070 (0.010 to 0.160)"
+    assert "Fixed comparator operating point SAS <5." in paragraphs
+    assert "Fixed comparator operating point SAS ≤7." in paragraphs
+    assert "binary metrics are N/A for the adapted SPARK index" in paragraphs
+    assert "Matched minus original-cohort ML estimates" in paragraphs
+
+    manuscript = manuscript_path.read_text()
+    assert "Adapted SPARK index (9 components)" in manuscript
+    assert "15.0% in the matched subset and 20.0% in the original cohort" in manuscript
+    assert "AP +0.030 to +0.030 and AUROC -0.040 to -0.040" in manuscript
+    assert "no scorable operations among 100 operations" in manuscript
+    assert "creatinine measurements extending to two weeks" in manuscript
+    assert "10.1111/aas.12965" in manuscript
+    assert "SIM-AKI" not in manuscript

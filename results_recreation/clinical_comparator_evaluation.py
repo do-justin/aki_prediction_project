@@ -24,9 +24,10 @@ from results_recreation.metrics_summary import (
 
 BRANCH = "non_windowed"
 FEATURE_SETS = ("preop_only", "all_five_waveforms", "preop_and_all_five")
-OUTCOME_COMPARATORS = {"any_aki": ("asa", "sim_aki"), "icu_admission": ("asa", "sas")}
+OUTCOME_COMPARATORS = {"any_aki": ("asa", "sas", "spark"), "icu_admission": ("asa", "sas")}
 SCOPE_OUTCOMES = {"main_shared": tuple(OUTCOME_COMPARATORS), "icu_waveform_sensitivity": ("icu_admission",)}
-SCORE_THRESHOLDS = {"asa": (3, "asa_ge_3"), "sim_aki": (0.10, "sim_aki_ge_0.10"), "sas": (7, "sas_le_7")}
+SAS_AKI_THRESHOLD = 5
+SAS_ICU_THRESHOLD = 7
 BOOTSTRAP_REPLICATES = 5000
 BOOTSTRAP_SEED = 0
 RANK_METRICS = ("ap", "auroc")
@@ -41,6 +42,7 @@ METRIC_COLUMNS = (
     *COMPARISON_COLUMNS, *MODEL_ID_COLUMNS, *DENOMINATOR_COLUMNS, *BOOTSTRAP_COLUMNS,
     "threshold", "threshold_policy", "ap", "auroc", "brier", "sensitivity", "specificity",
     "precision", "f1", "accuracy", "npv", "tn", "fp", "fn", "tp",
+    "full_ap", "full_auroc", "matched_minus_full_ap", "matched_minus_full_auroc",
     *(f"{metric}_{field}" for metric in RANK_METRICS for field in ("ci_lower", "ci_upper", "n_bootstrap_valid")),
 )
 DELTA_COLUMNS = (
@@ -49,7 +51,7 @@ DELTA_COLUMNS = (
 )
 COVERAGE_COLUMNS = (
     *COMPARISON_COLUMNS, *DENOMINATOR_COLUMNS, "n_source_operations", "n_source_patients",
-    "n_source_events", "n_source_event_patients", "excluded_statuses", "excluded_reasons", "status",
+    "n_source_events", "n_source_event_patients", "source_prevalence", "excluded_statuses", "excluded_reasons", "status",
 )
 
 
@@ -185,23 +187,36 @@ def _check_predictions(scope: str, predictions: dict[tuple, PredictionSet]) -> d
     return checked
 
 
-def _check_score_fields(matched: pd.DataFrame, comparator: str) -> None:
+def _score_inputs(matched: pd.DataFrame, comparator: str, outcome: str) -> tuple[np.ndarray, np.ndarray | None, float, str]:
     score = matched.score.to_numpy(dtype=float)
     risk = matched.risk_score.to_numpy(dtype=float)
-    if not matched.positive.isin([0, 1]).all() or not np.isfinite(score).all() or not np.isfinite(risk).all():
-        raise ValueError(f"Nonfinite scores or invalid fixed classes for {comparator}")
-    threshold = SCORE_THRESHOLDS[comparator][0]
+    if not np.isfinite(score).all() or not np.isfinite(risk).all():
+        raise ValueError(f"Nonfinite scores for {comparator}")
     if comparator == "asa":
+        threshold, policy = 3, "asa_ge_3"
         valid = np.isin(score, [1, 2, 3, 4]) & (risk == score)
         positive = score >= threshold
-    elif comparator == "sim_aki":
-        valid = (score >= 0) & (score <= 1) & (risk == score)
-        positive = score >= threshold
-    else:
+        stored_class_valid = np.array_equal(positive, matched.positive)
+    elif comparator == "sas":
         valid = np.isin(score, np.arange(11)) & (risk == 10 - score)
-        positive = score <= threshold
-    if not valid.all() or not np.array_equal(positive, matched.positive):
+        # The shared score table can retain the original ICU flag. Compute the
+        # endpoint-specific class from the SAS value for both comparisons.
+        stored = matched.positive.notna().to_numpy()
+        stored_class_valid = np.array_equal(score[stored] <= SAS_ICU_THRESHOLD, matched.positive.to_numpy()[stored])
+        if outcome == "any_aki":
+            threshold, policy = SAS_AKI_THRESHOLD, "sas_lt_5"
+            positive = score < threshold
+        else:
+            threshold, policy = SAS_ICU_THRESHOLD, "sas_le_7"
+            positive = score <= threshold
+    else:
+        threshold, policy = np.nan, "not_applicable"
+        valid = (score >= 0) & (risk == score)
+        positive = None
+        stored_class_valid = matched.positive.isna().all()
+    if not valid.all() or not stored_class_valid:
         raise ValueError(f"Score orientation or fixed classification disagrees with the {comparator} protocol")
+    return risk, positive, threshold, policy
 
 
 def _denominators(frame: pd.DataFrame) -> dict:
@@ -222,12 +237,20 @@ def _excluded_reasons(scores: pd.DataFrame) -> str:
     return json.dumps({str(code): int(n) for code, n in counts.items()}, sort_keys=True)
 
 
-def _point_metrics(labels: np.ndarray, risk: np.ndarray, positive: np.ndarray, *, probability: bool) -> dict:
-    tn, fp, fn, tp = (int(value) for value in confusion_matrix(labels, positive, labels=[0, 1]).ravel())
+def _point_rank_metrics(labels: np.ndarray, risk: np.ndarray) -> dict:
     return {
-        "ap": float(average_precision_score(labels, risk)) if tp + fn else np.nan,
-        "auroc": float(roc_auc_score(labels, risk)) if tp + fn and tn + fp else np.nan,
-        "brier": float(brier_score_loss(labels, risk)) if probability else np.nan,
+        "ap": float(average_precision_score(labels, risk)) if labels.any() else np.nan,
+        "auroc": float(roc_auc_score(labels, risk)) if labels.any() and not labels.all() else np.nan,
+    }
+
+
+def _point_metrics(labels: np.ndarray, risk: np.ndarray, positive: np.ndarray | None, *, probability: bool) -> dict:
+    points = _point_rank_metrics(labels, risk)
+    points["brier"] = float(brier_score_loss(labels, risk)) if probability else np.nan
+    if positive is None:
+        return points
+    tn, fp, fn, tp = (int(value) for value in confusion_matrix(labels, positive, labels=[0, 1]).ravel())
+    return points | {
         "sensitivity": tp / (tp + fn) if tp + fn else np.nan,
         "specificity": tn / (tn + fp) if tn + fp else np.nan,
         "precision": tp / (tp + fp) if tp + fp else 0.0,
@@ -296,6 +319,10 @@ def evaluate_scope(
         models = {key: frame for key, frame in checked.items() if key[1] == outcome}
         reference = next(iter(models.values()))
         source_denominators = _denominators(reference)
+        full_metrics = {
+            (family, feature_set): _point_rank_metrics(frame.y_true.to_numpy(), frame.y_prob_calibrated.to_numpy())
+            for (family, _, _, feature_set), frame in models.items()
+        }
         for comparator in OUTCOME_COMPARATORS[outcome]:
             score = scores[scores.comparator.eq(comparator)].set_index("caseid")
             if len(score) != len(reference) or not reference.caseid.isin(score.index).all():
@@ -311,6 +338,7 @@ def evaluate_scope(
             status = "unavailable" if matched.empty else "available" if matched.y_true.nunique() == 2 else "single_class"
             coverage.append(labels | denominators | {
                 **{name.replace("n_", "n_source_", 1): value for name, value in source_denominators.items()},
+                "source_prevalence": reference.y_true.mean(),
                 "excluded_statuses": json.dumps(score.loc[~available, "status"].value_counts().to_dict(), sort_keys=True),
                 "excluded_reasons": _excluded_reasons(score),
                 "status": status,
@@ -318,13 +346,11 @@ def evaluate_scope(
             if matched.empty:
                 continue
 
-            matched_score = score.loc[available]
-            _check_score_fields(matched_score, comparator)
+            risk, positive, threshold, policy = _score_inputs(score.loc[available], comparator, outcome)
             truth = matched.y_true.to_numpy(dtype=int)
-            rank_scores = [matched_score.risk_score.to_numpy(dtype=float)]
-            classes = [matched_score.positive.to_numpy(dtype=int)]
-            threshold, policy = SCORE_THRESHOLDS[comparator]
-            specifications = [("clinical_score", comparator, threshold, policy, comparator == "sim_aki")]
+            rank_scores = [risk]
+            classes = [positive]
+            specifications = [("clinical_score", comparator, threshold, policy, False)]
             for (family, _, _, feature_set), frame in models.items():
                 subset = frame.loc[available]
                 rank_scores.append(subset.y_prob_calibrated.to_numpy(dtype=float))
@@ -351,6 +377,8 @@ def evaluate_scope(
                     point.update({f"{metric}_ci_lower": lower, f"{metric}_ci_upper": upper,
                                   f"{metric}_n_bootstrap_valid": valid})
                     if index:
+                        full = full_metrics[(family, feature_set)][metric]
+                        point.update({f"full_{metric}": full, f"matched_minus_full_{metric}": points[index][metric] - full})
                         differences = samples - rank_estimates[0, :, column]
                         lo, hi, n_valid = _bootstrap_interval(differences, n_bootstrap, label=metric, warn_missing=False)
                         deltas.append(descriptor | {
