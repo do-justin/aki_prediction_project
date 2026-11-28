@@ -4,7 +4,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import vitaldb
 
 from data_preparation.aki_cohort import (
     annotate_aki_eligibility,
@@ -18,7 +17,7 @@ from data_preparation.artifact_metadata import (
 )
 from data_preparation.cohort_scopes import COHORT_SCOPES, build_cohort_manifest, cohort_counts
 from data_preparation.eeg_study import (
-    TRACK_CATALOG_NAME, available_cases, eeg_profile, track_catalog, valid_operation_times, write_source_cohort,
+    TRACK_CATALOG_NAME, eeg_profile, track_catalog, valid_operation_times, write_source_cohort,
 )
 from data_preparation.inputs import (
     AKI_COHORT_FLOW_MANDATORY_COLUMNS,
@@ -33,6 +32,8 @@ from data_preparation.inputs import (
     RESULTS_DIR,
     WAVEFORM_SUBSTITUTIONS,
 )
+
+from data_preparation.vitaldb_native import load_inventory
 
 PAPER_DIR = Path(os.getenv("PAPER_DIR", RESULTS_DIR.parent / "paper"))
 COHORT_FLOW_COUNTS_FILE = Path(
@@ -78,25 +79,19 @@ def _print_missing_percentages(df: pd.DataFrame) -> None:
 
 
 def _restrict_to_required_waveforms(
-    df: pd.DataFrame, catalog: pd.DataFrame | None = None,
+    df: pd.DataFrame, inventory=None,
 ) -> tuple[pd.DataFrame, list[dict[str, object]]]:
-    print(
-        "Using vitaldb.find_cases() to find all cases with the "
-        f"'{MANDATORY_WAVEFORMS}' waveforms..."
-    )
+    if inventory is None:
+        inventory = load_inventory(RAW_DIR)
+    print(f"Checking local VitalDB track availability for {MANDATORY_WAVEFORMS}.")
 
     cohort_case_ids = df["caseid"].tolist()
     valid_cases_in_cohort = cohort_case_ids
     waveform_counts: list[dict[str, object]] = []
 
     for track_name in MANDATORY_WAVEFORMS:
-        if catalog is None:
-            cases_with_wave = vitaldb.find_cases([track_name])
-            for substitute in WAVEFORM_SUBSTITUTIONS.get(track_name, ()):
-                cases_with_wave = np.union1d(cases_with_wave, vitaldb.find_cases([substitute]))
-        else:
-            names = (track_name, *WAVEFORM_SUBSTITUTIONS.get(track_name, ()))
-            cases_with_wave = sorted(available_cases(catalog, names, suffix=True))
+        names = (track_name, *WAVEFORM_SUBSTITUTIONS.get(track_name, ()))
+        cases_with_wave = sorted(set().union(*(inventory.available_cases(name) for name in names)))
 
         print(
             "Total cases in VitalDB with "
@@ -180,6 +175,7 @@ def _annotate_non_aki_eligibility(df: pd.DataFrame) -> pd.DataFrame:
 def _build_aki_flow_counts(
     department_df: pd.DataFrame,
     cr_labs: pd.DataFrame,
+    inventory=None,
 ) -> dict[str, object]:
     source_df = pd.read_csv(INPUT_FILE)
     aki_flow_counts: dict[str, object] = {
@@ -221,7 +217,9 @@ def _build_aki_flow_counts(
         }
     )
 
-    waveform_df, waveform_counts = _restrict_to_required_waveforms(mandatory_df)
+    waveform_df, waveform_counts = (_restrict_to_required_waveforms(mandatory_df, inventory)
+                                    if inventory is not None
+                                    else _restrict_to_required_waveforms(mandatory_df))
     annotated_df = annotate_aki_eligibility(waveform_df, cr_labs)
 
     preop_before = len(annotated_df)
@@ -271,6 +269,7 @@ def _build_aki_flow_counts(
 
 
 def main() -> None:
+    inventory = load_inventory(RAW_DIR)
     clinical_df = pd.read_csv(INPUT_FILE)
     print(f"Total cases in VitalDB: {len(clinical_df)}")
     outer_stages = [_flow_stage("source", "All source operations", clinical_df)]
@@ -299,12 +298,9 @@ def main() -> None:
     print(broad_df.head())
     _print_missing_percentages(broad_df)
 
-    catalog = track_catalog(PROCESSED_DIR, create=True) if eeg_profile() else None
+    catalog = track_catalog(PROCESSED_DIR, inventory=inventory, create=True) if eeg_profile() else None
     clinical_eligible = broad_df[valid_operation_times(broad_df)] if catalog is not None else broad_df
-    if catalog is None:
-        broad_df, _ = _restrict_to_required_waveforms(clinical_eligible)
-    else:
-        broad_df, _ = _restrict_to_required_waveforms(clinical_eligible, catalog)
+    broad_df, _ = _restrict_to_required_waveforms(clinical_eligible, inventory)
     outer_stages.append(_flow_stage("waveforms", "Required waveform availability", broad_df))
     print(
         "\nYour shared outer cohort with available waveform data now has "
@@ -317,13 +313,16 @@ def main() -> None:
     cohort_df = annotate_aki_eligibility(cohort_df, cr_labs)
     cohort_df = annotate_aki_labels(cohort_df, cr_labs)
     cohort_df = _annotate_non_aki_eligibility(cohort_df)
-    source_hashes = {"clinical_data_sha256": file_sha256(INPUT_FILE),
-                     "lab_data_sha256": file_sha256(LAB_DATA_FILE)}
+    source_hashes = {
+        "clinical_data_sha256": file_sha256(INPUT_FILE),
+        "lab_data_sha256": file_sha256(LAB_DATA_FILE),
+        "vitaldb_inventory_sha256": inventory.digest,
+        "vitaldb_waveform_release_sha256": inventory.release_sha256,
+    }
     if catalog is not None:
         candidates = write_source_cohort(PROCESSED_DIR, cohort_df, clinical_eligible, broad_df, catalog)
         cohort_df = cohort_df[cohort_df["caseid"].isin(candidates)].sort_values("caseid")
-        source_hashes.update(vitaldb_track_catalog_sha256=file_sha256(PROCESSED_DIR / TRACK_CATALOG_NAME),
-                             vitaldb_waveform_release_sha256=file_sha256(RAW_DIR / "SHA256SUMS.txt"))
+        source_hashes["vitaldb_track_catalog_sha256"] = file_sha256(PROCESSED_DIR / TRACK_CATALOG_NAME)
 
     print("\nAKI eligibility counts:")
     print(cohort_df["eligible_any_aki"].value_counts(dropna=False))
@@ -360,7 +359,7 @@ def main() -> None:
 
     if catalog is not None:
         return
-    aki_flow_counts = _build_aki_flow_counts(department_df, cr_labs)
+    aki_flow_counts = _build_aki_flow_counts(department_df, cr_labs, inventory)
     aki_flow_counts["cohort_scopes"] = {
         scope: build_cohort_manifest(cohort_df, scope) for scope in COHORT_SCOPES
     }

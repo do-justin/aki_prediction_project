@@ -15,7 +15,7 @@ roots and launcher commands. Scientific settings are in
   use the gated core queue, which mixes model families, before supplementary
   grids. The [pilot record](window-duration-pilot.md) covers saved-model
   duration follow-up.
-- Requested real-data smoke uses a fresh disposable root and live VitalDB access.
+- Requested real-data smoke uses a fresh disposable root and the verified local VitalDB release.
 - Never overwrite historical artifacts or bypass failed provenance checks.
 - Use run manifests for study status and the [manuscript handoff](manuscript-reorientation.md)
   for publication decisions.

@@ -12,8 +12,11 @@ from artifact_paths import DEFAULT_ARTIFACT_ROOT, DEFAULT_MEDIA_ROOT, path_is_wi
 BASELINE_REPO = Path("/home/exouser/projects/aki_prediction_project")
 PRESERVATION_ROOT = Path("/home/exouser/codex-handoffs/joms-manuscript-pre-eeg-2026-11-25")
 ORIGINAL_EEG_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-feasibility-v1"
-DEFAULT_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-feasibility-pycatch22-1.0.2-v1"
-AMPLITUDE_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-feasibility-pycatch22-1.0.2-amplitude-v1"
+HISTORICAL_EEG_ROOTS = tuple(DEFAULT_ARTIFACT_ROOT / "studies" / name for name in (
+    "eeg-feasibility-pycatch22-1.0.2-v1", "eeg-feasibility-pycatch22-1.0.2-amplitude-v1",
+))
+DEFAULT_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-vitaldb-native-v1"
+AMPLITUDE_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-vitaldb-native-amplitude-v1"
 DEFAULT_RAW_ROOT = DEFAULT_MEDIA_ROOT / "projects/aki_prediction_project/data/raw"
 LAYOUT_OVERRIDES = {
     "DATA_DIR": "data", "PROCESSED_DIR": "data/processed",
@@ -26,7 +29,7 @@ def _require_isolation(root: Path, paths: dict[str, Path], raw: Path) -> None:
     from data_preparation.eeg import AMPLITUDE_PROTOCOL, qc_protocol
 
     amplitude = qc_protocol() == AMPLITUDE_PROTOCOL
-    protected = [raw, DEFAULT_RAW_ROOT, BASELINE_REPO, PRESERVATION_ROOT, ORIGINAL_EEG_ROOT,
+    protected = [raw, DEFAULT_RAW_ROOT, BASELINE_REPO, PRESERVATION_ROOT, ORIGINAL_EEG_ROOT, *HISTORICAL_EEG_ROOTS,
                  DEFAULT_STUDY_ROOT if amplitude else AMPLITUDE_STUDY_ROOT,
                  *DEFAULT_STUDY_ROOT.parent.glob("manuscript-*")]
     if amplitude and (reference := os.getenv("AKI_EEG_W4_REFERENCE")):
@@ -117,12 +120,19 @@ def _pilot_plot(caseid, loaded, path: Path) -> None:
     plt.close(figure)
 
 
+def _init_pilot_worker(inventory):
+    global _pilot_inventory
+    _pilot_inventory = inventory
+
+
 def _benchmark_case(task):
-    from data_preparation.eeg import extract_eeg_case
+    from data_preparation.eeg import EEG_TRACKS, extract_eeg_case
+    from data_preparation.vitaldb_native import open_case
 
     caseid, start, end, raw = task
     started = perf_counter()
-    _, timings, qc = extract_eeg_case(caseid, start, end, raw)
+    prepared = open_case(_pilot_inventory, caseid, EEG_TRACKS, start, end)
+    _, timings, qc = extract_eeg_case(caseid, start, end, raw, prepared=prepared)
     return {"caseid": caseid, "source": qc.get("selected_source"), "qc_status": qc["status"],
             "failure_reason": qc.get("failure_reason"), "full_status": qc["branch_status"]["full"],
             "windowed_status": qc["branch_status"]["windowed"],
@@ -135,21 +145,23 @@ def run_pilot(args) -> int:
 
     root = configure_environment()
     from data_preparation.artifact_metadata import file_sha256
-    from data_preparation.eeg import EEG_FALLBACK, EEG_WAVEFORM, load_clean_eeg, protocol_fingerprint
+    from data_preparation.eeg import EEG_FALLBACK, EEG_TRACKS, EEG_WAVEFORM, load_clean_eeg, protocol_fingerprint
     from data_preparation.eeg_study import available_cases, track_catalog, valid_operation_times, write_csv, write_json
     from data_preparation.inputs import MANDATORY_WAVEFORMS, RAW_DIR, WAVEFORM_SUBSTITUTIONS
+    from data_preparation.vitaldb_native import load_inventory, open_case
     import numpy as np
     import pandas as pd
 
     pilot = root / "pilot"
     pilot.mkdir(exist_ok=True)
-    catalog = track_catalog(pilot, create=True)
+    inventory = load_inventory(RAW_DIR)
+    catalog = track_catalog(pilot, inventory=inventory, create=True)
     clinical = pd.read_csv(RAW_DIR / "clinical_data.csv", usecols=["caseid", "opstart", "opend", "ane_type", "asa"])
     general = clinical["ane_type"].astype("string").str.strip().str.casefold().eq("general")
     allowed_asa = ~clinical["asa"].astype("string").str.strip().str.upper().isin({"5", "5.0", "6", "6.0", "V", "VI"})
     clinical = clinical[general & allowed_asa & valid_operation_times(clinical)].copy()
     original_four = set.intersection(*(available_cases(
-        catalog, (channel, *WAVEFORM_SUBSTITUTIONS.get(channel, ())), suffix=True
+        catalog, (channel, *WAVEFORM_SUBSTITUTIONS.get(channel, ()))
     ) for channel in MANDATORY_WAVEFORMS))
     eeg1 = available_cases(catalog, (EEG_WAVEFORM,))
     eeg2 = available_cases(catalog, (EEG_FALLBACK,))
@@ -176,7 +188,8 @@ def run_pilot(args) -> int:
         if caseid in used:
             continue
         used.add(caseid)
-        loaded = load_clean_eeg(caseid, row["opstart"], row["opend"], RAW_DIR)
+        prepared = open_case(inventory, caseid, EEG_TRACKS, row["opstart"], row["opend"])
+        loaded = load_clean_eeg(caseid, row["opstart"], row["opend"], RAW_DIR, prepared=prepared)
         _pilot_plot(caseid, loaded, pilot / f"{caseid}_raw_clean.png")
         qc_path = pilot / f"{caseid}_qc.json"
         if not qc_path.is_file():
@@ -195,14 +208,16 @@ def run_pilot(args) -> int:
             ordered = sorted(options, key=lambda item: (item[2] - item[1], item[0]))
             tasks.append(ordered[len(ordered) // 2])
     worker_count = max(1, len(tasks))
-    with ProcessPoolExecutor(max_workers=worker_count) as pool:
+    with ProcessPoolExecutor(max_workers=worker_count, initializer=_init_pilot_worker, initargs=(inventory,)) as pool:
         futures = {}
         for task in tasks:
             caseid = task[0]
             path = pilot / f"{caseid}_benchmark.json"
             if path.is_file():
                 cached = json.loads(path.read_text())
-                if cached.get("protocol") == protocol_fingerprint() and cached.get("interval") == list(task[1:3]):
+                if (cached.get("protocol") == protocol_fingerprint()
+                        and cached.get("interval") == list(task[1:3])
+                        and cached.get("inventory_sha256") == inventory.digest):
                     rows[caseid].update(cached["summary"])
                     continue
             futures[pool.submit(_benchmark_case, task)] = task
@@ -212,7 +227,8 @@ def run_pilot(args) -> int:
             rows[caseid].update(summary)
             write_json(pilot / f"{caseid}_qc.json", qc)
             write_json(pilot / f"{caseid}_benchmark.json", {"protocol": protocol_fingerprint(),
-                                                            "interval": [start, end], "summary": summary})
+                                                            "interval": [start, end], "summary": summary,
+                                                            "inventory_sha256": inventory.digest})
             print(f"Pilot benchmark {rows[caseid]['stratum']} {caseid}: {summary['full_status']} / "
                   f"{summary['windowed_status']} ({summary['elapsed_seconds']:.1f}s, "
                   f"{summary['peak_rss_kib'] / 1024:.0f} MiB peak)", flush=True)
@@ -223,7 +239,8 @@ def run_pilot(args) -> int:
     status = "benchmarked" if not missing else "incomplete"
     write_json(pilot / "protocol_freeze.json", {"status": status, "protocol": protocol_fingerprint(),
                                                "cases": len(rows), "workers": worker_count, "missing_benchmark_strata": missing,
-                                               "track_catalog_sha256": file_sha256(pilot / "eeg_source_tracks.csv")})
+                                               "track_catalog_sha256": file_sha256(pilot / "eeg_source_tracks.csv"),
+                                               "inventory_sha256": inventory.digest})
     if missing:
         raise ValueError(f"Pilot had no qualifying extraction in {', '.join(missing)}. Increase the blinded sample.")
     return 0

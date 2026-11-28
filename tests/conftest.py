@@ -43,6 +43,8 @@ def pytest_configure(config):
         "THREADS_PER_MODEL", "N_TRIALS", "BLAS_THREADS", "PARALLEL_BACKEND",
         "AKI_TRIAL_HISTORY_DIR", "AKI_CONFIG_CPU_RESERVATION", "AKI_REPORT_CPU_BUDGET", "AKI_EXPECTED_FOLD_HASH",
         "CASE_LIMIT", "HPO_TRIALS", "SMOKE_OUTCOMES",
+        "AKI_VITALDB_INVENTORY", "AKI_STUDY_PROFILE", "AKI_EEG_QC_PROTOCOL",
+        "AKI_EEG_TRACK_CATALOG", "AKI_EEG_W4_REFERENCE",
     ):
         environment.delenv(name, raising=False)
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
@@ -60,10 +62,13 @@ def pytest_report_header(config):
 @pytest.fixture(autouse=True)
 def no_live_vitaldb_requests(monkeypatch):
     import vitaldb
+    from vitaldb import dataset
 
     def unexpected_request(*args, **kwargs):
         pytest.fail("Offline tests must replace VitalDB data requests with a synthetic fixture.")
 
-    for name in ("load_case", "find_cases", "load_clinical_data", "load_lab_data"):
-        if hasattr(vitaldb, name):
-            monkeypatch.setattr(vitaldb, name, unexpected_request)
+    for module in (vitaldb, dataset):
+        for name in ("load_case", "find_cases", "get_track_names", "load_trk", "load_trks",
+                     "load_clinical_data", "load_lab_data"):
+            if hasattr(module, name):
+                monkeypatch.setattr(module, name, unexpected_request)

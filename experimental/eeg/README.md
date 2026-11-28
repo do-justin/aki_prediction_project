@@ -1,19 +1,24 @@
 # EEG feasibility study
 
+Future EEG studies on this branch use the same verified local VitalDB release
+for all five waveform groups. Build the [native inventory](../../data_preparation/README.md#local-vitaldb-input)
+before starting the pilot. Replay completed CSV-era studies from their frozen
+checkouts and environments.
+
 This worktree runs the separate VitalDB EEG feasibility analysis. The [original handoff](VitalDB_EEG_Codex_Handoff.md) records the study design and evidence for each QC choice. The EEG study uses the established preoperative variables, AKI and ICU labels, and Catch24 model families. It adds timestamped native EEG and restricts comparisons to a shared five-modality roster in both branches.
 
 ## Extractor upgrade
 
 This revision uses `pycatch22 1.0.2` in a separate locked Conda environment and study root. The original `0.4.5` extraction was paused after 35 operation checkpoints. Its code, environment, artifacts and pause record remain under the original branch and study root.
 
-The upgrade retains 128 Hz EEG, the signal-quality protocol, the original waveform sources, and the grouped validation design. It recomputes all five waveform groups with the native 1.0.2 descriptor definitions and order. Explicit `mask_nans=False` preserves undefined descriptors and their window aggregation behavior. Descriptor values can change across versions, including periodicity and embedding distance. Historical feature, model, and split artifacts are version-specific. Verified raw track responses and the frozen track catalog can be copied independently.
+The original 1.0.2 upgrade retained 128 Hz EEG, the signal-quality protocol, and the grouped validation design. It recomputes all five waveform groups with the native 1.0.2 descriptor definitions and order. Explicit `mask_nans=False` preserves undefined descriptors and their window aggregation behavior. Descriptor values can change across versions, including periodicity and embedding distance. Historical feature, model, and split artifacts are version-specific. Verified raw track responses and the frozen track catalog can be copied independently.
 
 In the outcome-blinded comparison, whole-operation Catch24 on one 4-hour-25-minute 128 Hz record took 21 seconds with 1.0.2 and 19 minutes 40 seconds in the 0.4.5 pilot. Three 10-minute excerpts showed 9–14× speedups. The new routine can exit early after the first qualifying periodicity peak, so the gain varies by waveform. The other pinned dependencies passed the lock audit and carry over to this revision.
 
 ## Execution checklist
 
 - [x] Preserve the manuscript baseline (`ab39e021468c692fd31e9b3d62f7637d24c4cfaa`) and historical core fitting revision (`fcff7c7c9794e0ea8405814c68176760a2eb9afc`). The local baseline tag is `joms-manuscript-pre-eeg-2026-11-25`. The verified recovery copy is at `/home/exouser/codex-handoffs/joms-manuscript-pre-eeg-2026-11-25`, with a file and display-source inventory, Git bundles, binary replay inputs, and the author document at revision 3160. The release checksum catalog identifies the read-only waveform files.
-- [x] Implement the isolated EEG extractor upgrade. The original branch and study remain available. The four original waveforms use the pinned VitalDB loader's numerical gridding and a frozen public-track cache. EEG reads native local packets and retains the actual observation clock for SQI.
+- [x] Implement the isolated EEG extractor upgrade. The original branch and study remain available. The historical studies read the four comparator waveforms from frozen public-track CSVs and EEG from native packets.
 - [ ] Complete and inspect the blinded pilot. Review `pilot/pilot_cases.csv`, the raw/cleaned examples, QC records, and the protocol fingerprint. Review timestamps, units, gap shape, and resources before preparing the definitive cohort.
 - [ ] Complete both feature branches and the joint split preflight. Review `data/processed/eeg_attrition.json` and `control/eeg_split_preflight.json`. A split failure in any combination blocks fitting for the entire study.
 - [ ] Complete isolated diagnostic fits and reporting in `diagnostic/`. The diagnostic marker binds to the exact code and validated split gate.
@@ -28,9 +33,13 @@ The `eeg-qc-amplitude-v1` protocol flags missing or nonfinite samples and raw ab
 
 Amplitude excursions can affect direct amplitude statistics and the standardized series used by other Catch24 descriptors. [Seo et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC8040410/), [Giattino et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC5420579/), and [Xi et al.](https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0199120) support a ±100 µV screening heuristic for segments or epochs. Our sample-level mask, interpolation, and 5% case rule are adaptations. The cutoff can also flag physiological high-amplitude activity. The protocol was selected on methodological grounds and the outcome-blind trace review, without comparing model performance across QC settings. The earlier strict study is the sensitivity reference. A same-operation comparison would be needed to separate preprocessing effects from selection effects.
 
-The replay projected 5,088 cases passing the EEG screen. With the original four modalities and outcome eligibility applied, it projected 3,153 shared operations in 3,048 patients, with 173 AKI events and 756 ICU admissions, and 5,010 broader ICU operations in 4,851 patients, with 936 ICU admissions. Adding the amplitude mask reduced the projected shared cohort by 36 operations (1.1%) relative to raw completeness alone. The rerun uses the native local release. Recovery of the 100 catalog-listed cases absent from the local recordings is a separate source-validation question.
+The replay projected 5,088 cases passing the EEG screen. With the original four modalities and outcome eligibility applied, it projected 3,153 shared operations in 3,048 patients, with 173 AKI events and 756 ICU admissions, and 5,010 broader ICU operations in 4,851 patients, with 936 ICU admissions. Adding the amplitude mask reduced the projected shared cohort by 36 operations (1.1%) relative to raw completeness alone. Those counts describe the historical hybrid-source run. The native run derives its counts from the verified local inventory and strict-reference replay.
 
-Use `AKI_EEG_QC_PROTOCOL=eeg-qc-amplitude-v1` with the separate default root `studies/eeg-feasibility-pycatch22-1.0.2-amplitude-v1`. Set `AKI_EEG_W4_REFERENCE` to the completed strict study root. After feature extraction and the split preflight, the supervisor checks the new case identities and counts against an independent replay from the strict masks before admitting diagnostic or definitive fits. The confirmation is recorded in `control/eeg_amplitude_cohort_confirmation.json`.
+Use `AKI_EEG_QC_PROTOCOL=eeg-qc-amplitude-v1` with the separate default root
+`studies/eeg-vitaldb-native-amplitude-v1`. Set `AKI_EEG_W4_REFERENCE` to a
+verified strict native study root with the same inventory and extraction
+settings. A strict native preparation and split preflight suffice to establish
+this reference. After feature extraction and the split preflight, the supervisor checks the new case identities and counts against an independent replay from the strict masks before admitting diagnostic or definitive fits. The confirmation is recorded in `control/eeg_amplitude_cohort_confirmation.json`.
 
 ## Commands
 
@@ -38,9 +47,9 @@ Run these commands from the EEG upgrade worktree. The launcher uses the study ro
 
 ```bash
 source /home/exouser/miniforge3/etc/profile.d/conda.sh
-conda activate aki_prediction_project_eeg_pycatch102
+conda activate aki_prediction_project_vitaldb_offline
 export RAW_DIR=/media/volume/catch22/projects/aki_prediction_project/data/raw
-export AKI_ARTIFACT_ROOT=/media/volume/catch22/data/aki_prediction_project/studies/eeg-feasibility-pycatch22-1.0.2-v1
+export AKI_ARTIFACT_ROOT=/media/volume/catch22/data/aki_prediction_project/studies/eeg-vitaldb-native-v1
 
 python -B -m run_catch22 experiments --study-profile eeg --dry-run
 python -B -m run_catch22 eeg-pilot
@@ -52,7 +61,7 @@ python -B -m run_catch22 experiments --study-profile eeg --report-only
 
 After the pilot and candidate commit, use `bash experimental/eeg/run_study.sh` in a dedicated tmux session to execute or resume the remaining stages. The supervisor records its current stage and exit status in `control/eeg-supervisor.status`. The launcher logs to `logs/experiment_log.txt`. A preflight status of `blocked` records a preparation, source, or operational failure. A status of `infeasible` records a scientifically unsupported split. Resumption uses the same code, artifact root, and protocol.
 
-Extraction defaults to one worker per available CPU, bounded by affinity, CPU quota, and remaining operations. `AKI_EXTRACTION_WORKERS` can lower that count. `AKI_EEG_DOWNLOAD_WORKERS` independently limits concurrent VitalDB downloads and defaults to four.
+Extraction defaults to one worker per available CPU, bounded by affinity, CPU quota, and remaining operations. `AKI_EXTRACTION_WORKERS` can lower that count.
 
 `results/catch22/eeg_report/` contains the manuscript-layout EEG Word and PDF books, vector figure assets, source tables, paired comparisons, curve data, and numerical explanation exports. The PDF books and standalone table proofs are exported from Word with LibreOffice Writer. Set `AKI_EEG_SOFFICE` to the Writer executable if `soffice` is outside `PATH`. The figure assets remain available as standalone vector PDFs.
 

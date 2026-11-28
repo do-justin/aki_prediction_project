@@ -30,8 +30,8 @@ installed = sorted(f"{canonicalize_name(d.metadata['Name'])}=={d.version}" for d
 (out/'installed-python.txt').write_text('\n'.join(installed)+'\n')
 expected = (repo/'locks/installed-python-linux-64.txt').read_text().splitlines()
 assert installed == expected, f'Installed distribution versions differ: {set(installed) ^ set(expected)}'
-report['checks']['installed_python_versions'] = 'passed; 70 distributions including Conda-owned Python packages'
-for dist in ['numpy','pandas','scipy','scikit-learn','matplotlib','optuna','xgboost-cpu','pytest','joblib','shap','vitaldb','pycatch22','interpret-core','numba','python-docx','PyYAML','plotly']:
+report['checks']['installed_python_versions'] = f'passed with {len(installed)} distributions including Conda-owned Python packages'
+for dist in ['numpy','pandas','scipy','scikit-learn','matplotlib','optuna','xgboost-cpu','pytest','joblib','shap','vitaldb','wfdb','pycatch22','interpret-core','numba','python-docx','PyYAML','plotly']:
     report['versions'][dist] = version(dist)
 
 for module in ['data_preparation.step_01_cohort_construction','data_preparation.step_02_catch_22','data_preparation.step_03_preop_prep','data_preparation.step_04_intraop_prep','data_preparation.step_05_data_merge','model_creation.step_06_run_hpo','model_creation.step_07_train_evaluate','reporting.make_report','reporting.make_shap_figures','results_recreation.metrics_summary','run_catch22']:

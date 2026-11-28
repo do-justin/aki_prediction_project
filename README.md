@@ -32,7 +32,7 @@ Linux x86_64 / Python 3.12 CPU is supported. Activate the validated environment:
 
 ```bash
 source "$HOME/miniforge3/etc/profile.d/conda.sh"
-conda activate aki_prediction_project
+conda activate aki_prediction_project_vitaldb_offline
 bash scripts/cpu/verify-offline.sh
 ```
 
@@ -40,7 +40,7 @@ For a new environment:
 
 ```bash
 conda env create -f environment.yml
-conda activate aki_prediction_project
+conda activate aki_prediction_project_vitaldb_offline
 python -m pip install -r requirements-test.txt
 ```
 
@@ -51,7 +51,8 @@ Aeon, AutoGluon and notebooks are outside the supported CPU profile.
 
 The verification script runs native checks and the full synthetic test suite in
 temporary directories. For a focused check, use `python -m pytest -q tests/test_<name>.py`.
-The [real-data smoke test](data_preparation/README.md#real-data-smoke) uses VitalDB.
+The [real-data smoke test](data_preparation/README.md#real-data-smoke) uses the
+[verified local VitalDB release](data_preparation/README.md#local-vitaldb-input).
 
 ## Manuscript figures and tables
 

@@ -27,6 +27,7 @@ from data_preparation.inputs import (
     RAW_DIR,
 )
 from data_preparation.step_02_catch_22 import COHORT_REQUIRED_COLUMNS, build_extraction_fingerprint
+from data_preparation.vitaldb_native import inventory_path
 from data_preparation.outcome_registry import (
     ALL_ELIGIBILITY_COLUMNS,
     ALL_OUTCOME_COLUMNS,
@@ -78,6 +79,12 @@ def validate_prepared_artifacts(
         cohort_path, artifact_role=STEP_01_COHORT_ARTIFACT,
         required_columns=[*COHORT_REQUIRED_COLUMNS, *COHORT_IDENTITY_COLUMNS],
     )
+    source_hashes = cohort_metadata.get("source_hashes", {})
+    required_hashes = {"clinical_data_sha256", "lab_data_sha256", "vitaldb_inventory_sha256",
+                       "vitaldb_waveform_release_sha256"}
+    if not all(source_hashes.get(key) for key in required_hashes):
+        raise ArtifactCompatibilityError(f"Missing local VitalDB source identities in {cohort_path}. "
+                                         "Use the frozen checkout for historical replay.")
     metadata_by_path = {}
     derived_scope_manifests = {}
     profile = eeg_profile()
@@ -116,15 +123,13 @@ def validate_prepared_artifacts(
         extraction_mode = {"non_windowed": "full", "windowed": "windowed"}.get(branch)
         if extraction_mode is None:
             raise ArtifactCompatibilityError(f"Unsupported processing branch {branch!r} in {path}.")
-        expected_fingerprint = expected_eeg.get(extraction_mode) if profile else build_extraction_fingerprint(cohort, extraction_mode)
+        expected_fingerprint = expected_eeg.get(extraction_mode) if profile else build_extraction_fingerprint(cohort, extraction_mode, source_hashes=source_hashes)
         if metadata.get("extraction_fingerprint") != expected_fingerprint:
             raise ArtifactCompatibilityError(
                 f"Waveform extraction fingerprint mismatch in {path}; use a fresh processed root."
             )
         metadata_by_path[path] = (frame, metadata)
 
-    required_hashes = {"clinical_data_sha256", "lab_data_sha256"}
-    reference_hashes = None
     for path, (frame, metadata) in metadata_by_path.items():
         if metadata.get("data_sha256") != file_sha256(path):
             raise ArtifactCompatibilityError(f"Prepared CSV content hash mismatch in {path}.")
@@ -140,15 +145,10 @@ def validate_prepared_artifacts(
             raise ArtifactCompatibilityError(
                 f"Patient/outcome/eligibility values disagree with the saved cohort in {path}."
             ) from exc
-        hashes = metadata.get("source_hashes", {})
-        if not required_hashes.issubset(hashes) or not all(hashes[key] for key in required_hashes):
-            raise ArtifactCompatibilityError(f"Missing raw source identities in {path}.")
-        if reference_hashes is None:
-            reference_hashes = hashes
-        elif hashes != reference_hashes:
-            raise ArtifactCompatibilityError(f"Prepared artifacts disagree on raw source hashes: {path}.")
+        if metadata.get("source_hashes") != source_hashes:
+            raise ArtifactCompatibilityError(f"Prepared artifacts disagree with cohort raw source hashes: {path}.")
     for key, source_path in (source_paths or {}).items():
-        if Path(source_path).is_file() and (reference_hashes or {}).get(key) != file_sha256(source_path):
+        if Path(source_path).is_file() and source_hashes.get(key) != file_sha256(source_path):
             raise ArtifactCompatibilityError(f"Raw source changed since preprocessing: {source_path}.")
 
     return derived_scope_manifests
@@ -177,10 +177,14 @@ def main() -> None:
     args = _parse_args()
 
     try:
-        sources = {"clinical_data_sha256": INPUT_FILE, "lab_data_sha256": LAB_DATA_FILE}
+        sources = {
+            "clinical_data_sha256": INPUT_FILE,
+            "lab_data_sha256": LAB_DATA_FILE,
+            "vitaldb_inventory_sha256": inventory_path(RAW_DIR),
+            "vitaldb_waveform_release_sha256": RAW_DIR / "SHA256SUMS.txt",
+        }
         if eeg_profile():
-            sources.update(vitaldb_track_catalog_sha256=COHORT_FILE.parent / TRACK_CATALOG_NAME,
-                           vitaldb_waveform_release_sha256=RAW_DIR / "SHA256SUMS.txt")
+            sources["vitaldb_track_catalog_sha256"] = COHORT_FILE.parent / TRACK_CATALOG_NAME
         validate_prepared_artifacts(
             None if args.skip_preop else PREOP_PROCESSED_FILE,
             {"non_windowed": WIDE_FEATURES_FILE, "windowed": WIDE_FEATURES_WINDOWED_FILE},

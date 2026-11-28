@@ -25,7 +25,8 @@ ORIGINAL_FAILURES = [f"{mode}_{channel}_failure" for mode in ("full", "windowed"
 )]
 AMPLITUDE_MASKS = ("source_missing", "source_nonfinite", "raw_amplitude_high")
 EXTRACTION_SOURCES = ("cohort_roster_sha256", "track_catalog_sha256", "waveform_release_sha256",
-                      "recording_identity_sha256")
+                      "recording_identity_sha256", "source_policy", "source_hashes",
+                      "pycatch22_version", "catch24_options", "vitaldb_version", "scipy_version")
 IDENTITY_COLUMNS = ("caseid", "subjectid", "eligible_any_aki", "aki_label", "eligible_icu_admission", "y_icu_admit")
 
 
@@ -41,6 +42,9 @@ def _audits(processed: Path) -> tuple[pd.DataFrame, dict, str]:
 def _source_identity(processed: Path, protocol: str) -> tuple[dict, str]:
     path = processed / "eeg_extraction_checkpoints/fingerprint.json"
     fingerprint = json.loads(path.read_text())
+    if any(fingerprint[mode].get("original_four_source") != "physionet-vitaldb-1.0.0-native"
+           for mode in ("full", "windowed")):
+        raise ValueError(f"The EEG source must be an all-native VitalDB extraction: {path}")
     sources = {key: fingerprint["full"][key] for key in EXTRACTION_SOURCES}
     for mode in ("full", "windowed"):
         entry = fingerprint[mode]
@@ -120,13 +124,6 @@ def confirm_cohort(strict_root: Path, study_root: Path | None = None) -> dict:
     both = eeg_qc.loc[eeg_qc[ORIGINAL_FAILURES].isna().all(axis=1)]
     expected = {scope: select_cohort(both, scope) for scope in SCOPES}
     scopes = _describe(expected, strict)
-    counts = (len(eeg_qc), len(both), scopes["main_shared"]["operations"], scopes["main_shared"]["patients"],
-              scopes["main_shared"]["outcomes"]["any_aki"]["positive_operations"],
-              scopes["main_shared"]["outcomes"]["icu_admission"]["positive_operations"],
-              scopes["icu_waveform_sensitivity"]["operations"], scopes["icu_waveform_sensitivity"]["patients"],
-              scopes["icu_waveform_sensitivity"]["outcomes"]["icu_admission"]["positive_operations"])
-    if counts != (5088, 5010, 3153, 3048, 173, 756, 5010, 4851, 936):
-        raise ValueError(f"Archived mask replay differs from the projected cohorts: {counts}.")
     report = {
         "status": "projected", "protocol": AMPLITUDE_PROTOCOL, "strict_root": str(strict_root),
         "strict_case_audit_sha256": strict_audit_hash, "strict_fingerprint_sha256": strict_fingerprint_hash,

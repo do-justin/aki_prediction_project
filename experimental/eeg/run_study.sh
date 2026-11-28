@@ -5,11 +5,10 @@ worktree="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$worktree"
 project_conda="${AKI_CONDA_INIT:-/home/exouser/miniforge3/etc/profile.d/conda.sh}"
 source "$project_conda"
-conda activate aki_prediction_project_eeg_pycatch102
+conda activate "${AKI_CONDA_ENV:-aki_prediction_project_vitaldb_offline}"
 export RAW_DIR="${RAW_DIR:-/media/volume/catch22/projects/aki_prediction_project/data/raw}"
 export PYTHONDONTWRITEBYTECODE=1
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-export AKI_EEG_DOWNLOAD_WORKERS="${AKI_EEG_DOWNLOAD_WORKERS:-4}"
 
 if [[ -n "$(git status --porcelain)" ]]; then
     printf 'Commit the verified EEG implementation before running this supervisor.\n' >&2

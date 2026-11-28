@@ -5,7 +5,6 @@ import json
 from importlib.metadata import version
 from multiprocessing import Pool
 from pathlib import Path
-from typing import Dict, Any, Tuple
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
@@ -30,14 +29,44 @@ from data_preparation.inputs import (
     GENERATE_WINDOWED_FEATURES,
     FULL_FEATURE_TARGET_SR,
     CATCH_22_WINDOWED_FILE,
+    RAW_DIR,
 )
 from data_preparation.waveform_processing import (
-    WAVEFORM_SPECS, RESAMPLING_POLICY, process_signal, harmonize_sr, load_and_validate_case,
+    WAVEFORM_SPECS, RESAMPLING_POLICY, process_signal, harmonize_sr,
 )
+from data_preparation.vitaldb_native import load_inventory, map_waveform, open_case, waveform_missing_code
 from runtime_resources import available_cpu_count
 
 COHORT_REQUIRED_COLUMNS = ["caseid", "opstart", "opend"]
-EXTRACTION_PROTOCOL_VERSION = 3
+EXTRACTION_PROTOCOL_VERSION = 4
+NATIVE_SOURCE_POLICY = {
+    "waveform_source": "physionet-vitaldb-1.0.0-native",
+    "case_clock": "case_started_event",
+    "operative_grid": "truncate_bounds_at_stored_rate",
+    "packet_grid": "nearest_slot_half_ties_later_conflicts_missing",
+    "accepted_rates_hz": {
+        name: [100, 500] if name.startswith("SNUADC/") else [spec["native_sr"]]
+        for name, spec in WAVEFORM_SPECS.items()
+    },
+}
+COMPARATOR_TRACKS = tuple(dict.fromkeys(
+    name for primary in MANDATORY_WAVEFORMS
+    for name in (primary, *WAVEFORM_SUBSTITUTIONS.get(primary, ()))
+))
+
+
+def native_source_hashes(inventory) -> dict[str, str]:
+    return {
+        "vitaldb_inventory_sha256": inventory.digest,
+        "vitaldb_waveform_release_sha256": inventory.release_sha256,
+    }
+
+
+def require_cohort_inventory(cohort_metadata: dict, inventory) -> None:
+    saved = cohort_metadata.get("source_hashes", {})
+    if any(saved.get(key) != value for key, value in native_source_hashes(inventory).items()):
+        raise ArtifactCompatibilityError("The cohort was built with a different VitalDB inventory. "
+                                         "Rebuild it in a fresh processed directory.")
 
 
 def extraction_worker_count(task_count: int) -> int:
@@ -49,11 +78,13 @@ def extraction_worker_count(task_count: int) -> int:
     return min(available, requested, task_count)
 
 
-def build_extraction_fingerprint(cohort_df: pd.DataFrame, mode: str) -> dict:
+def build_extraction_fingerprint(
+    cohort_df: pd.DataFrame, mode: str, *, source_hashes: dict | None = None,
+) -> dict:
     """Identify signal inputs/settings before permitting checkpoint reuse."""
     roster = cohort_df[COHORT_REQUIRED_COLUMNS].sort_values("caseid").to_csv(index=False)
     code_files = [Path(__file__), Path(__file__).with_name("waveform_processing.py"),
-                  Path(__file__).with_name("catch24.py")]
+                  Path(__file__).with_name("catch24.py"), Path(__file__).with_name("vitaldb_native.py")]
     return {
         "extraction_protocol_version": EXTRACTION_PROTOCOL_VERSION,
         "mode": mode,
@@ -62,6 +93,9 @@ def build_extraction_fingerprint(cohort_df: pd.DataFrame, mode: str) -> dict:
         "pycatch22_version": version("pycatch22"),
         "catch24_options": dict(CATCH24_OPTIONS),
         "vitaldb_version": version("vitaldb"),
+        "source_policy": NATIVE_SOURCE_POLICY,
+        "source_hashes": {key: value for key, value in (source_hashes or {}).items()
+                          if key.startswith("vitaldb_")},
         "scipy_version": version("scipy"),
         "resampling_policy": dict(RESAMPLING_POLICY),
         "waveforms": list(MANDATORY_WAVEFORMS),
@@ -135,7 +169,8 @@ def _save_mode_checkpoint(conf: dict, fingerprint: dict) -> None:
                "extraction_fingerprint": fingerprint,
                "error_file": str(error_path),
                "requested_caseids": conf.get("requested_caseids", []),
-               "successful_pairs": len(conf["processed_pairs"])}
+               "successful_pairs": len(conf["processed_pairs"]),
+               "ecg_selected_leads": conf.get("ecg_selected_leads", {})}
     meta_path = metadata_path_for(output_path)
     temporary = meta_path.with_suffix(meta_path.suffix + ".tmp")
     temporary.write_text(json.dumps(payload, indent=2, sort_keys=True))
@@ -145,37 +180,12 @@ def _save_mode_checkpoint(conf: dict, fingerprint: dict) -> None:
 if GENERATE_WINDOWED_FEATURES:
     assert WIN_SEC is not None and SLIDE_SEC is not None, "WIN_SEC and SLIDE_SEC must be set for windowed extraction."
 
-def _process_case(case: Tuple[int, float, float, str]) -> Tuple[Dict[str, Any], Dict[str, float]]:
-    """
-    Processes a single case/waveform pair.
-    Returns:
-        - results: Dict with keys 'full' and/or 'windowed' containing feature dicts.
-        - timings: Dict of timing metrics.
-    """
-    caseid, opstart, opend, waveform_key = case
+def _process_segment(caseid: int, waveform_key: str, seg: np.ndarray, spec: dict) -> tuple[dict, dict]:
+    """Extract both feature representations from the supplied operative grid."""
     timings = {}
     results = {}
-    
-    start = time.perf_counter()
 
     try:
-        # 1. Load waveform with substitutions logic
-        wave, spec_key_loaded, error_msg = load_and_validate_case(caseid, waveform_key, WAVEFORM_SUBSTITUTIONS)
-        
-        if error_msg:
-             err = {'caseid': caseid, 'waveform': waveform_key, 'error': error_msg}
-             return {'error': err}, timings
-        
-        spec = WAVEFORM_SPECS[spec_key_loaded]
-        end = time.perf_counter()
-        timings['load_case'] = end - start
-        start = end
-
-        # 5. Slicing at NATIVE sample rate
-        native_sr = spec['native_sr']
-        seg = wave[int(opstart * native_sr):int(opend * native_sr)]
-        seg = seg.squeeze()
-        
         # 6. Treat all nonfinite samples as missing under the same 5% rule.
         if seg.size == 0:
             err = {'caseid': caseid, 'waveform': waveform_key, 'error': 'invalid_signal_empty'}
@@ -193,8 +203,10 @@ def _process_case(case: Tuple[int, float, float, str]) -> Tuple[Dict[str, Any], 
         # 7. & 8. Filtering and Resampling
         seg, error_msg = process_signal(seg, spec, caseid, waveform_key)
         if error_msg:
-             err = {'caseid': caseid, 'waveform': waveform_key, 'error': error_msg}
-             return {'error': err}, timings
+            if error_msg.startswith(("filtering_error:", "resampling_error:")):
+                raise RuntimeError(error_msg)
+            err = {"caseid": caseid, "waveform": waveform_key, "error": error_msg}
+            return {"error": err}, timings
 
         target_sr = spec['target_sr']
 
@@ -267,10 +279,70 @@ def _process_case(case: Tuple[int, float, float, str]) -> Tuple[Dict[str, Any], 
 
         return results, timings
 
-    except Exception as e:
-        logging.error(f"Error processing case {caseid} waveform {waveform_key}: {e}")
-        err = {'caseid': caseid, 'waveform': waveform_key, 'error': str(e)}
-        return {'error': err}, timings
+    except Exception as exc:
+        raise RuntimeError(f"Catch24 failed for case {caseid}, waveform {waveform_key}: {exc}") from exc
+
+def _native_comparator(recording, origin, caseid, opstart, opend, waveform_key):
+    """Select and map the native signal before running the existing cleaning policy."""
+    started = time.perf_counter()
+    for name in (waveform_key, *WAVEFORM_SUBSTITUTIONS.get(waveform_key, ())):
+        track = recording.trks.get(name)
+        if track is not None and any(np.size(packet["val"]) for packet in track.recs):
+            break
+    else:
+        return {"error": {"caseid": caseid, "waveform": waveform_key,
+                          "error": "empty_signal_or_missing"}}, {}, {}
+
+    rate = float(track.srate)
+    if track.type != 1 or rate not in NATIVE_SOURCE_POLICY["accepted_rates_hz"][name]:
+        raise ArtifactCompatibilityError(f"Case {caseid}, {name}: unsupported VitalDB waveform rate {rate}.")
+    gain, offset = (track.gain, track.offset) if track.fmt > 2 else (1.0, 0.0)
+    if not np.isfinite([gain, offset]).all() or gain == 0:
+        raise ArtifactCompatibilityError(f"Case {caseid}, {name}: invalid waveform gain or offset.")
+    start, stop = int(opstart * rate), int(opend * rate)
+    values, observed_times, audit = map_waveform(
+        track.recs, origin, start, stop, rate, gain, offset, 1.0,
+        missing_code=waveform_missing_code(track),
+    )
+    del observed_times
+    audit.update(source_track=name, native_rate_hz=rate, source_unit=track.unit,
+                 missing_samples=int(np.count_nonzero(~np.isfinite(values))))
+    load_time = time.perf_counter() - started
+    result, timings = _process_segment(caseid, waveform_key, values,
+                                       {**WAVEFORM_SPECS[name], "native_sr": rate})
+    timings["load_case"] = load_time
+    return result, timings, audit
+
+
+def _restore_ecg_leads(inventory, complete: set, saved: dict[str, str]) -> dict[str, str]:
+    """Rebuild the lead ledger if a checkpoint stopped between CSV and metadata writes."""
+    primary = "SNUADC/ECG_II"
+    leads = {}
+    for caseid, waveform in complete:
+        if waveform != primary:
+            continue
+        tracks = inventory.cases[int(caseid)]["tracks"]
+        for name in (primary, *WAVEFORM_SUBSTITUTIONS.get(primary, ())):
+            if tracks.get(name, {}).get("nonempty"):
+                leads[str(caseid)] = name
+                break
+    if any(leads.get(caseid) != name for caseid, name in saved.items()):
+        raise ArtifactCompatibilityError("The checkpoint ECG lead ledger differs from the native inventory.")
+    return leads
+
+
+def _init_native_worker(inventory):
+    global _worker_inventory
+    _worker_inventory = inventory
+
+
+def _process_operation(task):
+    caseid, start, end, channels = task
+    names = tuple(dict.fromkeys(name for channel in channels
+                                for name in (channel, *WAVEFORM_SUBSTITUTIONS.get(channel, ()))))
+    recording, origin = open_case(_worker_inventory, caseid, names, start, end)
+    return [_native_comparator(recording, origin, caseid, start, end, channel) for channel in channels]
+
 
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -302,64 +374,61 @@ def main():
 
     # Load Cohort
     try:
-        cohort_df, _ = read_versioned_csv(
+        cohort_df, cohort_metadata = read_versioned_csv(
             COHORT_FILE,
             artifact_role=STEP_01_COHORT_ARTIFACT,
             required_columns=COHORT_REQUIRED_COLUMNS,
         )
     except (FileNotFoundError, ArtifactCompatibilityError) as exc:
         raise SystemExit(str(exc)) from exc
+    inventory = load_inventory(RAW_DIR)
+    require_cohort_inventory(cohort_metadata, inventory)
+    source_hashes = native_source_hashes(inventory)
     logging.info(f"Loaded {len(cohort_df)} cases from {COHORT_FILE}")
 
-    # Checkpoint logic: We need to process a pair if it is missing from ANY enabled output
+    if not outputs_config:
+        raise ValueError("Enable at least one waveform feature branch.")
+
+    # The verified source makes both successful features and signal-QC rejections resumable.
     processed_pairs_by_mode = {}
     for mode, conf in outputs_config.items():
-        conf["fingerprint"] = build_extraction_fingerprint(cohort_df, mode)
+        conf["fingerprint"] = build_extraction_fingerprint(cohort_df, mode, source_hashes=source_hashes)
         conf["requested_caseids"] = sorted(cohort_df["caseid"].tolist())
         processed_pairs = load_processed_pairs(conf["file"], conf["error_file"], conf["fingerprint"])
         conf["processed_pairs"] = processed_pairs
+        errors_path = Path(conf["error_file"])
+        if errors_path.exists():
+            errors = pd.read_csv(errors_path, usecols=["caseid", "waveform"])
+            if errors.isna().any().any() or errors.duplicated().any():
+                raise ArtifactCompatibilityError(f"Invalid waveform failure checkpoint: {errors_path}")
+            conf["failed_pairs"] = set(errors.itertuples(index=False, name=None))
+            if not processed_pairs.isdisjoint(conf["failed_pairs"]):
+                raise ArtifactCompatibilityError(f"Waveform successes and failures overlap: {errors_path}")
+        else:
+            conf["failed_pairs"] = set()
+        metadata = metadata_path_for(conf["file"])
+        saved_leads = json.loads(metadata.read_text()).get("ecg_selected_leads", {}) if metadata.exists() else {}
+        conf["ecg_selected_leads"] = _restore_ecg_leads(
+            inventory, processed_pairs | conf["failed_pairs"], saved_leads,
+        )
         _save_mode_checkpoint(conf, conf["fingerprint"])
-        processed_pairs_by_mode[mode] = processed_pairs
+        processed_pairs_by_mode[mode] = processed_pairs | conf["failed_pairs"]
         logging.info(f"Mode '{mode}': Found {len(processed_pairs)} previously processed pairs.")
 
-    # Expand cohort
-    wf_df = pd.DataFrame({'waveform': MANDATORY_WAVEFORMS})
-    cohort_df['__k'] = 1
-    wf_df['__k'] = 1
-    cohort_expanded = (cohort_df.merge(wf_df, on='__k', how='left').drop(columns='__k'))
-    del cohort_df
-
-    # Determine worklist
-    # Skip a pair only when every enabled mode has a saved successful result.
-    # Recomputed modes are discarded by the per-mode writer below.
-    if not processed_pairs_by_mode:
-        universal_processed = set()
-    else:
-        universal_processed = set.intersection(*processed_pairs_by_mode.values())
-    
-    if universal_processed:
-        processed_pairs_df = pd.DataFrame(list(universal_processed), columns=['caseid', 'waveform'])
-        cohort_to_process = (
-            cohort_expanded.merge(processed_pairs_df, on=['caseid', 'waveform'], how='left', indicator=True)
-                           .loc[lambda df: df['_merge'] == 'left_only']
-                           .drop(columns=['_merge'])
-        )
-    else:
-        cohort_to_process = cohort_expanded
-    
-    del cohort_expanded
-
-    if cohort_to_process.empty:
+    # Group pending waveform pairs by operation so each recording is decoded once.
+    complete = set.intersection(*processed_pairs_by_mode.values())
+    cases_to_process = []
+    for caseid, start, end in cohort_df[COHORT_REQUIRED_COLUMNS].itertuples(index=False, name=None):
+        channels = tuple(name for name in MANDATORY_WAVEFORMS if (caseid, name) not in complete)
+        if channels:
+            cases_to_process.append((int(caseid), float(start), float(end), channels))
+    if not cases_to_process:
         logging.info("All pairs processed in all enabled modes. Nothing to do.")
         return
 
-    cases_to_process = list(
-        cohort_to_process[['caseid', 'opstart', 'opend', 'waveform']]
-        .itertuples(index=False, name=None)
-    )
-    
-    logging.info(f"{len(cohort_to_process)} pairs to process.")
-
+    cases_to_process.sort(key=lambda task: (-(task[2] - task[1]), task[0]))
+    pair_count = sum(len(task[3]) for task in cases_to_process)
+    logging.info("%s waveform pairs in %s operations to process.", pair_count, len(cases_to_process))
     num_processes = extraction_worker_count(len(cases_to_process))
     checkpoint_pairs = int(os.getenv("AKI_EXTRACTION_CHECKPOINT_PAIRS", "32"))
     if checkpoint_pairs < 1:
@@ -367,31 +436,29 @@ def main():
     
     logging.info(f"Using {num_processes} worker processes.")
     
-    with Pool(processes=num_processes) as pool:
-        with tqdm(total=len(cases_to_process), desc="Extracting Features") as pbar:
-            for completed, (result_dict, _timing) in enumerate(pool.imap_unordered(_process_case, cases_to_process), 1):
-                # Handle global error (loading failure)
-                if 'error' in result_dict:
-                    # This error applies to ALL modes
-                    for mode in outputs_config:
-                        error = result_dict['error']
-                        if (error['caseid'], error['waveform']) not in outputs_config[mode]['processed_pairs']:
-                            outputs_config[mode]['errors'].append(error)
-                else:
-                    # Distribute results to respective modes
-                    for mode, res in result_dict.items():
-                        pair = (res['caseid'], res['waveform'])
-                        if pair in outputs_config[mode]['processed_pairs']:
+    completed = 0
+    with Pool(processes=num_processes, initializer=_init_native_worker, initargs=(inventory,)) as pool:
+        with tqdm(total=pair_count, desc="Extracting Features") as pbar:
+            for operation in pool.imap_unordered(_process_operation, cases_to_process):
+                for result, _timing, source in operation:
+                    for mode, conf in outputs_config.items():
+                        row = result["error"] if "error" in result else result[mode]
+                        pair = (row["caseid"], row["waveform"])
+                        if pair in conf["processed_pairs"] or pair in conf["failed_pairs"]:
                             continue
-                        if 'error' in res:
-                            outputs_config[mode]['errors'].append(res)
+                        if row["waveform"] == "SNUADC/ECG_II" and source:
+                            conf["ecg_selected_leads"][str(row["caseid"])] = source["source_track"]
+                        if "error" in row:
+                            conf["errors"].append(row)
+                            conf["failed_pairs"].add(pair)
                         else:
-                            outputs_config[mode]['features'].append(res)
-                            outputs_config[mode]['processed_pairs'].add(pair)
-                if completed % checkpoint_pairs == 0:
-                    for conf in outputs_config.values():
-                        _save_mode_checkpoint(conf, conf["fingerprint"])
-                pbar.update()
+                            conf["features"].append(row)
+                            conf["processed_pairs"].add(pair)
+                    completed += 1
+                    if completed % checkpoint_pairs == 0:
+                        for conf in outputs_config.values():
+                            _save_mode_checkpoint(conf, conf["fingerprint"])
+                    pbar.update()
 
     for conf in outputs_config.values():
         _save_mode_checkpoint(conf, conf["fingerprint"])

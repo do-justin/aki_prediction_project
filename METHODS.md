@@ -222,7 +222,7 @@ filter the complete operative segment, resample to the channel target rate, then
 extract whole-case or windowed features. Filtering is not repeated separately
 inside each window.
 
-The loader uses `vitaldb.load_case(..., interval=1/native_sr)`. ECG II is attempted
+The manuscript loader used `vitaldb.load_case(..., interval=1/native_sr)`. ECG II is attempted
 first; V5 is tried only if loading fails or returns an empty/missing signal.
 A loaded II signal that later fails quality checks does not trigger a V5 retry.
 Feature rows retain the requested `SNUADC/ECG_II` channel key even when V5 was
@@ -243,6 +243,20 @@ or streaming predictions.
   leading/trailing gaps use the nearest finite endpoint; there is no separate
   maximum contiguous-gap duration
 - empty or nonfinite filtered/resampled signals fail extraction explicitly
+
+### Native waveform source for new runs
+
+New core and EEG extractions read the verified PhysioNet VitalDB 1.0.0
+recordings through the local native reader. One case read supplies the requested
+tracks. The `Case started` event anchors their shared clock. Native samples are
+placed at their recorded rate on the case-relative grid after verifying
+clinical and recorded operation bounds. The reader leaves absent samples and
+conflicting overlaps missing and recognizes native missing codes before applying
+physical scaling. The same crop, missingness threshold, filter bands, target
+rates and window definitions apply. SNUADC recordings stored at 100 Hz are
+filtered at 100 Hz. The extraction fingerprint records the native source and
+Catch24 1.0.2. Source and extractor differences can change feature values, so
+native extractions use a separate study root.
 
 ### Channel-specific filtering and resampling
 

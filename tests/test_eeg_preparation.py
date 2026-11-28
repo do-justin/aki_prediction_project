@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import gzip
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pycatch22
 import pytest
-from vitaldb import dataset
 
 from data_preparation import eeg_extraction, eeg_study
 from data_preparation.artifact_metadata import file_sha256, metadata_path_for
@@ -28,34 +27,22 @@ def test_catch24_upgrade_preserves_undefined_values():
     assert np.isfinite(pycatch22.catch22_all(signal, catch24=True)["values"][index])
 
 
-def test_frozen_catalog_initializes_fresh_processed_directory(monkeypatch, tmp_path):
+def test_native_catalog_initializes_fresh_processed_directory(monkeypatch, tmp_path):
+    expected = "caseid,tname\n9,BIS/EEG1_WAV\n"
     frozen = tmp_path / "pilot-tracks.csv"
-    frozen.write_text("caseid,tname,tid\n9,BIS/EEG1_WAV,track123\n")
+    frozen.write_text(expected)
     processed = tmp_path / "new-study" / "data" / "processed"
+    inventory = SimpleNamespace(available_cases=lambda name: {9} if name == "BIS/EEG1_WAV" else set())
     monkeypatch.setenv("AKI_EEG_TRACK_CATALOG", str(frozen))
 
-    catalog = eeg_study.track_catalog(processed, create=True)
+    catalog = eeg_study.track_catalog(processed, inventory=inventory, create=True)
 
     assert eeg_study.available_cases(catalog, ("BIS/EEG1_WAV",)) == {9}
-    assert (processed / eeg_study.TRACK_CATALOG_NAME).read_bytes() == frozen.read_bytes()
+    assert (processed / eeg_study.TRACK_CATALOG_NAME).read_text() == expected
 
-
-@pytest.mark.parametrize("content", ("Time,Value\n0,1\n,2\n0.04,3\n", "Time,Value\n0,1\n0.02,2\n0.04,3\n"))
-def test_frozen_original_track_reader_preserves_vitaldb_grid(monkeypatch, tmp_path, content):
-    path = tmp_path / "track.csv.gz"
-    path.write_bytes(gzip.compress(content.encode(), mtime=0))
-    real_read_csv = pd.read_csv
-
-    def use_local_source(source, *args, **kwargs):
-        return real_read_csv(path if str(source).startswith("https://api.vitaldb.net/") else source, *args, **kwargs)
-
-    monkeypatch.setattr(pd, "read_csv", use_local_source)
-    monkeypatch.setattr(eeg_extraction, "_cache_dir", tmp_path, raising=False)
-    monkeypatch.setattr(eeg_extraction, "_track_sources", {}, raising=False)
-    expected = dataset.load_trk("track", interval=0.01)
-    actual = eeg_extraction._cached_track("track", interval=0.01)
-    np.testing.assert_array_equal(actual, expected)
-    assert eeg_extraction._track_sources == {"track": file_sha256(path)}
+    frozen.write_text("caseid,tname\n10,BIS/EEG1_WAV\n")
+    with pytest.raises(ValueError, match="pilot catalogue differs"):
+        eeg_study.track_catalog(processed, inventory=inventory, create=True)
 
 
 def test_pivot_qualifies_complete_records_with_undefined_descriptors(monkeypatch, tmp_path):
