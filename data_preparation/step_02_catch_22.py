@@ -34,6 +34,7 @@ from data_preparation.inputs import (
 from data_preparation.waveform_processing import (
     WAVEFORM_SPECS, RESAMPLING_POLICY, process_signal, harmonize_sr, load_and_validate_case,
 )
+from data_preparation.waveform_protocol import HARMONIZED_SAMPLING, waveform_sampling
 from runtime_resources import available_cpu_count
 
 COHORT_REQUIRED_COLUMNS = ["caseid", "opstart", "opend"]
@@ -54,7 +55,8 @@ def build_extraction_fingerprint(cohort_df: pd.DataFrame, mode: str) -> dict:
     roster = cohort_df[COHORT_REQUIRED_COLUMNS].sort_values("caseid").to_csv(index=False)
     code_files = [Path(__file__), Path(__file__).with_name("waveform_processing.py"),
                   Path(__file__).with_name("catch24.py")]
-    return {
+    sampling = waveform_sampling()
+    fingerprint = {
         "extraction_protocol_version": EXTRACTION_PROTOCOL_VERSION,
         "mode": mode,
         "cohort_roster_sha256": hashlib.sha256(roster.encode()).hexdigest(),
@@ -67,7 +69,7 @@ def build_extraction_fingerprint(cohort_df: pd.DataFrame, mode: str) -> dict:
         "waveforms": list(MANDATORY_WAVEFORMS),
         "substitutions": WAVEFORM_SUBSTITUTIONS,
         "signal_specs": WAVEFORM_SPECS,
-        "full_target_sr": FULL_FEATURE_TARGET_SR,
+        "full_target_sr": None if sampling == HARMONIZED_SAMPLING else FULL_FEATURE_TARGET_SR,
         "window_seconds": WIN_SEC if mode == "windowed" else None,
         "slide_seconds": SLIDE_SEC if mode == "windowed" else None,
         "max_missing_fraction": 0.05,
@@ -76,6 +78,11 @@ def build_extraction_fingerprint(cohort_df: pd.DataFrame, mode: str) -> dict:
         "missing_feature_policy": "preserve_nan",
         "invalid_descriptor_policy": "nonfinite_to_nan_float64_nan_propagating_aggregates_ddof_1",
     }
+    if sampling == HARMONIZED_SAMPLING:
+        code_path = Path(__file__).with_name("waveform_protocol.py")
+        fingerprint["code_sha256"][code_path.name] = hashlib.sha256(code_path.read_bytes()).hexdigest()
+        fingerprint["sampling_protocol"] = sampling
+    return fingerprint
 
 
 def load_processed_pairs(output_path: Path, error_path: Path, fingerprint: dict) -> set:
@@ -205,8 +212,9 @@ def _process_case(case: Tuple[int, float, float, str]) -> Tuple[Dict[str, Any], 
                 # Log error but don't fail the whole case if windowed might work (unlikely but possible)
                 results['full'] = {'caseid': caseid, 'waveform': waveform_key, 'error': 'invalid_signal_flatline_or_all_nan'}
             else:
-                # Keep the 10 Hz full-series limit with anti-alias resampling.
-                seg_full = harmonize_sr(seg, target_sr, FULL_FEATURE_TARGET_SR)
+                # Harmonized extraction uses the same preprocessed samples as windowed extraction.
+                seg_full = (seg if waveform_sampling() == HARMONIZED_SAMPLING
+                            else harmonize_sr(seg, target_sr, FULL_FEATURE_TARGET_SR))
                 if seg_full.size == 0 or not np.isfinite(seg_full).all():
                     results['full'] = {'caseid': caseid, 'waveform': waveform_key,
                                        'error': 'invalid_full_resampled_signal_empty_or_nonfinite'}

@@ -43,8 +43,8 @@ GENERATE_FULL_FEATURES = os.getenv("GENERATE_FULL_FEATURES", "True").lower() == 
 GENERATE_WINDOWED_FEATURES = os.getenv("GENERATE_WINDOWED_FEATURES", "False").lower() == "true"
 # target sampling frequency for resampling (in Hz)
 TARGET_SR = 10
-# Sampling rate for full-case feature extraction (Non-Windowed)
-# Reduced to 10 Hz to manage computational complexity of catch22 on long sequences.
+# Legacy rate for whole-operation Catch24. The harmonized protocol uses the
+# post-filter rate defined for each channel instead.
 FULL_FEATURE_TARGET_SR = 10
 # name of column for outcome variable
 OUTCOME = DEFAULT_OUTCOME_COLUMN

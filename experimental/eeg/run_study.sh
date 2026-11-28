@@ -53,8 +53,7 @@ if [[ "${AKI_EEG_QC_PROTOCOL:-}" == eeg-qc-amplitude-v1 ]]; then
     phase=cohort_confirmation
     phase_started=$SECONDS
     record running
-    python -B -m experimental.eeg.verify_amplitude_cohort \
-        --study-root "$AKI_ARTIFACT_ROOT" --strict-root "${AKI_EEG_W4_REFERENCE:?Set the strict EEG study reference}"
+    python -B -m experimental.eeg.verify_amplitude_cohort --study-root "$AKI_ARTIFACT_ROOT"
     record_timing 0
 fi
 phase=diagnostic

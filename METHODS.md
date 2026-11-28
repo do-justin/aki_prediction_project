@@ -252,14 +252,15 @@ the operative segment. This is forward-backward, zero-phase filtering. The
 design order is reported explicitly because bandpass transformation and
 forward-backward application affect the resulting filter order/response.
 
-| Channel | VitalDB source | Native grid (Hz) | Butterworth design | Windowed rate (Hz) | Whole-case rate (Hz) |
+| Channel | VitalDB source | Native grid (Hz) | Butterworth design | Windowed rate (Hz) | Legacy whole-case rate (Hz) |
 | --- | --- | ---: | --- | ---: | ---: |
 | PPG | `SNUADC/PLETH` | 500 | Bandpass 0.1–10 Hz | 100 | 10 |
 | ECG | `SNUADC/ECG_II`, loading fallback `SNUADC/ECG_V5` | 500 | Bandpass 0.5–40 Hz | 100 | 10 |
 | CO2 | `Primus/CO2` | 62.5 | Low-pass 8 Hz | 62.5 | 10 |
 | Airway pressure | `Primus/AWP` | 62.5 | Low-pass 12 Hz | 62.5 | 10 |
 
-For full-case feature extraction, signals at the channel target rate undergo
+In the completed four-waveform and amplitude-screened EEG studies, the original
+four signals at their channel target rates undergo
 an additional resampling step to 10 Hz for computational efficiency. Windowed
 extraction instead uses that channel target rate directly. The same filtered
 operative segment supplies both enabled branches.
@@ -280,6 +281,15 @@ signals too short for its required padding.
 The existing quality rules do not implement a separate spike/saturation detector
 or a blanket amplitude-based exclusion.
 
+For the planned harmonized five-waveform study, whole-operation and windowed
+Catch24 use the same filtered samples at 100 Hz for ECG and PPG and 62.5 Hz for
+Primus capnography and airway pressure. Raw BIS EEG remains at 128 Hz in both
+representations, with the amplitude-screened QC and 0.5–50 Hz filter. The
+existing 500→100 Hz anti-alias resampling for ECG and PPG still applies. The
+harmonized study omits the additional downsampling to 10 Hz. [VitalDB track
+catalog](https://vitaldb.net/dataset/?query=overview) · [VitalDB data descriptor,
+Table 2](https://pmc.ncbi.nlm.nih.gov/articles/PMC9178032/#Tab2)
+
 ## Feature engineering
 
 The production branch uses Catch24 features: the 22 canonical Catch22
@@ -290,8 +300,8 @@ the filtered/resampled signal, rather than unprocessed physiological levels.
 
 ### Non-windowed branch
 
-The `non_windowed` branch computes Catch24 on the full case after downsampling
-to 10 Hz. The filtered channel must first have population standard deviation
+The `non_windowed` branch computes Catch24 on the full operative segment at the
+configured representation rate. The filtered channel must first have population standard deviation
 at least `1e-6` at its channel-specific target rate.
 
 ### Windowed branch
@@ -307,9 +317,10 @@ uses integer sample counts: 500 samples at 100 Hz and 312 samples (4.992 seconds
 at 62.5 Hz. Only complete windows are used; a terminal partial window is discarded.
 Windows with population standard deviation below `1e-6` are excluded. A channel
 with no valid windows fails extraction. PPG/ECG windows retain 100 Hz, and CO2/airway
-pressure windows retain 62.5 Hz. Whole-case versus windowed comparisons
-therefore change temporal resolution as well as windowing and aggregation;
-they are not an isolated test of windowing at a common sampling rate.
+pressure windows retain 62.5 Hz. In the completed studies, the original four
+waveforms also differ in sampling rate between the two representations. In the
+planned harmonized study, both representations share sampling rates, while
+segmentation, aggregation, and feature counts still differ.
 
 Aggregation uses float64 and sample standard deviation (`ddof=1`). A single
 valid window has missing standard deviation. Undefined descriptors in any

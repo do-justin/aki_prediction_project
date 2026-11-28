@@ -4,6 +4,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml.ns import qn
 import joblib
 import numpy as np
 import pandas as pd
@@ -12,23 +13,30 @@ from reporting.manuscript_workspace.revise_publication import (
     MODEL_KEY, OUTCOME_KEY, abbreviation_key, add_frame, add_table, heading, note, row,
 )
 from reporting.manuscript_workspace.revision_data import (
-    BRANCHES, FAMILIES, METRICS, OUTCOMES, Study, verify_baselines,
+    BRANCHES, FAMILIES, INPUTS, METRICS, OUTCOMES, Study, verify_baselines,
 )
 from reporting.manuscript_workspace.revision_tables import (
     CATEGORIES, CHANNEL_SPECS, DESCRIPTORS, LABS, clinical_predictor_table,
 )
 from reporting.preop_descriptives import _ecg_display, _restrict_to_roster
-from data_preparation.eeg import AMPLITUDE_PROTOCOL, PROTOCOL
+from data_preparation.eeg import AMPLITUDE_PROTOCOL, EEG_WAVEFORM, PROTOCOL
 
 
 COHORT_SOURCES = ("aki_pleth_ecg_co2_awp.csv", "aki_preop_processed.csv")
 PREDICTOR_DICTIONARIES = ("clinical_parameters.csv", "lab_parameters.csv")
+WAVEFORM_RATE_TRACKS = (*[spec[1].split(";", 1)[0] for spec in CHANNEL_SPECS.values()], EEG_WAVEFORM)
+WAVEFORM_RATE_LABELS = ("ECG", "PPG", "CO₂", "airway pressure", "EEG")
 INPUT_CONFIGURATIONS = {
     "preop_only": "Preoperative only",
     "original_four_waveforms": "Four waveforms",
     "all_five_waveforms": "Four waveforms + EEG",
     "preop_and_original_four": "Preoperative + four waveforms",
     "preop_and_all_five": "Preoperative + four waveforms + EEG",
+}
+MANUSCRIPT_INPUTS = {
+    "preop_only": INPUTS["preop_only"],
+    "all_five_waveforms": INPUTS["all_waveforms"],
+    "preop_and_all_five": INPUTS["preop_and_all_waveforms"],
 }
 COHORT_BANDS = (
     "Study population", "Demographics", "Operative characteristics", "Comorbidities",
@@ -158,7 +166,7 @@ def descriptive_tables(studies, processed: Path, attrition):
     return _primary_characteristics(shared), comparison
 
 
-def performance_table(study, *, artifact_root: Path):
+def performance_table(study, *, artifact_root: Path, manuscript: bool = False):
     source = study["metrics"].set_index(["outcome", "model_type", "feature_set", "branch"], verify_integrity=True)
     baseline_study = Study(artifact_root, "main_shared")
     metrics = [key for metric in METRICS for key in (metric, f"{metric}_lower", f"{metric}_upper")]
@@ -169,7 +177,9 @@ def performance_table(study, *, artifact_root: Path):
             matched = baseline["predictions_equal"] and baseline["fitting_metadata_equal"] and source.loc[
                 (outcome, family, "preop_only", "non_windowed"), metrics
             ].equals(source.loc[(outcome, family, "preop_only", "windowed"), metrics])
-            for features, input_label in INPUT_CONFIGURATIONS.items():
+            if manuscript and not matched:
+                raise ValueError(f"The shared preoperative Table 2 row requires matching fits for {outcome}, {family}")
+            for features, input_label in (MANUSCRIPT_INPUTS if manuscript else INPUT_CONFIGURATIONS).items():
                 for branch, branch_label in BRANCHES.items():
                     key = (outcome, family, features, branch)
                     scores = source.loc[key]
@@ -205,7 +215,8 @@ def descriptor_table(extractor_version):
     return table
 
 
-def predictor_tables(study, *, extractor_version, raw: Path, eeg_protocol=PROTOCOL):
+def predictor_tables(study, *, extractor_version, raw: Path, sampling, eeg_protocol=PROTOCOL,
+                     manuscript: bool = False):
     baseline = study["predictions"][("ebm", "any_aki", "non_windowed", "preop_only")]
     path = baseline.path.parent.parent / "artifacts/folds/repeat_00/outer_00/preprocessor.pkl"
     if not path.resolve().is_relative_to(study["root"].resolve()):
@@ -217,21 +228,41 @@ def predictor_tables(study, *, extractor_version, raw: Path, eeg_protocol=PROTOC
     clinical, labs = (pd.read_csv(raw / name).set_index("Parameter", verify_integrity=True)
                       for name in PREDICTOR_DICTIONARIES)
     waveforms = [spec for spec in CHANNEL_SPECS.values()]
-    waveforms.append(("Frontal EEG (EEG)", "BIS/EEG1_WAV, loading fallback BIS/EEG2_WAV", "128 Hz", "0.5–50 Hz band-pass"))
+    waveforms.append((
+        "Electroencephalogram (EEG)" if manuscript else "Frontal EEG (EEG)",
+        "BIS/EEG1_WAV; loading fallback BIS/EEG2_WAV" if manuscript
+        else "BIS/EEG1_WAV, loading fallback BIS/EEG2_WAV",
+        "128 Hz", "0.5–50 Hz band-pass",
+    ))
     channels = pd.DataFrame(waveforms, columns=["Waveform", "VitalDB track", "Original sampling rate", "Filter"])
     channels.attrs["eeg_protocol"] = eeg_protocol
-    channels["Whole-operation rate"] = ["10 Hz"] * 4 + ["128 Hz"]
-    channels["Windowed rate"] = ["100 Hz", "100 Hz", "62.5 Hz", "62.5 Hz", "128 Hz"]
+    rates = sampling["rates_hz"]
+    for column, branch in (("Whole-operation rate", "non_windowed"), ("Windowed rate", "windowed")):
+        channels[column] = [f"{rates[branch][track]:g} Hz" for track in WAVEFORM_RATE_TRACKS]
+    channels.attrs["window_strides"] = {
+        f"{rate:g} Hz": int(sampling["window_slide_seconds"] * rate)
+        for rate in rates["windowed"].values()
+    }
     descriptors = descriptor_table(extractor_version)
     if "legacy_names" in descriptors.attrs:
         descriptions = descriptors["Catch24 descriptor"].map(descriptors.attrs["legacy_names"]).map(DESCRIPTORS)
         descriptors.insert(1, "Description", descriptions.fillna(descriptors["hctsa reference call"]))
+    if manuscript:
+        descriptors["Description"] = descriptors["Description"].str.replace(
+            "filtered, resampled signal units", "filtered signal units", regex=False,
+        )
     return clinical_predictor_table(fields, clinical, labs), channels, descriptors
 
 
-def _table_1(doc, frame):
-    table = add_table(doc, (3.43, 2.16, 1.47))
+def _table_1(doc, frame, *, manuscript):
+    table = add_table(doc, (3.518, 2.228, 1.524) if manuscript else (3.43, 2.16, 1.47))
     row(table, frame.columns, header=True, compact=True)
+    if manuscript:
+        for i, cell in enumerate(table.rows[0].cells):
+            properties = cell._tc.get_or_add_tcPr()
+            properties.remove(properties.find(qn("w:shd")))
+            if i:
+                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
     for values in frame.itertuples(index=False, name=None):
         row(table, values, band=values[0] in COHORT_BANDS, compact=True)
         for cell in table.rows[-1].cells[1:]:
@@ -245,27 +276,40 @@ def _table_1(doc, frame):
     return 1
 
 
-def _table_2(doc, frame):
+def _table_2(doc, frame, *, manuscript):
     count = 0
-    for _, outcome_rows in frame.groupby("Outcome", sort=False):
+    displays = (frame,) if manuscript else (group for _, group in frame.groupby("Outcome", sort=False))
+    for display in displays:
         if count:
             heading(doc, "Table 2. Performance by input configuration (continued)", page_break=True)
         table = add_table(doc, (.78, .67, 2.40, 1.07, 1.07, 1.07))
         row(table, frame.columns, header=True, compact=True)
-        for _, group in outcome_rows.groupby("Model", sort=False):
+        for _, group in display.groupby(["Outcome", "Model"], sort=False):
             scores = group[list(METRICS.values())].apply(lambda col: col.str.split("\n").str[0].astype(float))
             best = (scores.AP.max(), scores.AUROC.max(), scores["Brier score"].min())
             for i, values in enumerate(group.itertuples(index=False, name=None)):
                 shown = values if i == 0 else ("", "", *values[2:])
                 bold = tuple(3+j for j, (value, top) in enumerate(zip(scores.iloc[i], best, strict=True)) if value == top)
                 row(table, shown, font_size=8.5, compact=True, bold_columns=bold)
-        note(doc, CI_NOTE + " Bold marks the highest AP and AUROC and lowest Brier score within each outcome and model. "
+        interval_note = "Estimates (95% CIs)." if manuscript else CI_NOTE
+        note(doc, interval_note + " Bold marks the highest AP and AUROC and lowest Brier score within each outcome and model. "
              + abbreviation_key(*MODEL_KEY, "AP", "AUROC"))
         count += 1
     return count
 
 
-def _predictors(doc, clinical, channels, descriptors):
+def _rate_summary(rates, *, manuscript):
+    if len(set(rates[:-1])) == 1 and rates[0] != rates[-1]:
+        if manuscript:
+            return f"{rates[0]} for ECG, PPG, CO₂ and airway pressure, {rates[-1]} for EEG"
+        return f"{rates[0]} original four, {rates[-1]} EEG"
+    groups = {}
+    for rate, label in zip(rates, WAVEFORM_RATE_LABELS, strict=True):
+        groups.setdefault(rate, []).append(label)
+    return ", ".join(f"{rate} {'/'.join(labels)}" for rate, labels in groups.items())
+
+
+def _predictors(doc, clinical, channels, descriptors, *, manuscript):
     table = add_table(doc, (1.46, 1.71, 1.81, 2.08))
     row(table, ("Predictor", "Model input", "Unit or coding", "VitalDB clinical-table exceptions"),
         band=True, compact=True)
@@ -281,37 +325,51 @@ def _predictors(doc, clinical, channels, descriptors):
             row(table, (name.removeprefix("Preoperative "), field,
                         unit.removeprefix("Categorical. ").removeprefix("Continuous, "), source), compact=True)
     row(table, ["Waveform sources and preprocessing"], band=True, merge=((0, 3),), compact=True)
+    eeg_protocol = channels.attrs.get("eeg_protocol")
+    whole_rates = _rate_summary(channels["Whole-operation rate"].tolist(), manuscript=manuscript)
+    window_rates = _rate_summary(channels["Windowed rate"].tolist(), manuscript=manuscript)
+    strides = [f"{samples}{' samples' if i == 0 else ''} at {rate}"
+               for i, (rate, samples) in enumerate(channels.attrs["window_strides"].items())]
+    stride_note = (", ".join(strides[:-1]) + f", and {strides[-1]}") if len(strides) > 1 else strides[0]
     channels = channels[["Waveform", "VitalDB track", "Original sampling rate", "Filter"]]
     row(table, channels.columns, band=True, compact=True)
     for values in channels.itertuples(index=False, name=None):
         row(table, values, compact=True)
-    row(table, ["Crop to the operation. For the original four waveforms, reject segments with more than 5% "
-                "nonfinite samples and interpolate qualifying gaps before zero-phase Butterworth filtering "
-                "(design N = 4) and polyphase antialiasing resampling."],
-        merge=((0, 3),), compact=True)
-    if channels.attrs.get("eeg_protocol") == AMPLITUDE_PROTOCOL:
-        mask_note = ("For EEG, flag missing or nonfinite samples and amplitudes outside ±100 µV. BIS SQI is descriptive metadata. "
-                     "This sample-level mask adapts amplitude limits used for segment or epoch rejection.")
+    if manuscript:
+        row(table, ["Crop to the operative interval. Allow at most 5% missing or nonfinite samples. Raw EEG amplitudes "
+                    "outside ±100 µV also count toward this limit. Interpolate before zero-phase Butterworth filtering "
+                    "(design N = 4). Resampling uses polyphase antialiasing. BIS SQI is descriptive."],
+            merge=((0, 3),), compact=True)
     else:
-        mask_note = ("For EEG, mask missing samples, SQI below 50 or unavailable within the preceding second, "
-                     "and amplitudes outside ±100 µV.")
-    row(table, [f"{mask_note} The combined mask may cover at most 5% of the grid. Interpolate with nearest endpoint fill "
-                "before zero-phase Butterworth filtering (design N = 4)."], merge=((0, 3),), compact=True)
+        row(table, ["Crop to the operation. For the original four waveforms, reject segments with more than 5% "
+                    "nonfinite samples and interpolate qualifying gaps before zero-phase Butterworth filtering "
+                    "(design N = 4) and polyphase antialiasing resampling."],
+            merge=((0, 3),), compact=True)
+        if eeg_protocol == AMPLITUDE_PROTOCOL:
+            mask_note = ("For EEG, flag missing or nonfinite samples and amplitudes outside ±100 µV. "
+                         "BIS SQI is descriptive metadata. This sample-level mask adapts amplitude limits "
+                         "used for segment or epoch rejection.")
+        else:
+            mask_note = ("For EEG, mask missing samples, SQI below 50 or unavailable within the preceding second, "
+                         "and amplitudes outside ±100 µV.")
+        row(table, [f"{mask_note} The combined mask may cover at most 5% of the grid. Interpolate with nearest endpoint fill "
+                    "before zero-phase Butterworth filtering (design N = 4)."], merge=((0, 3),), compact=True)
     row(table, ["Feature construction"], band=True, merge=((0, 3),), compact=True)
     row(table, ("", "Whole-operation", "Windowed"), band=True, merge=((2, 3),), compact=True)
     for values in (
-        ("Sampling rate", "10 Hz original four, 128 Hz EEG", "100 Hz ECG/PPG, 62.5 Hz CO₂/airway pressure, 128 Hz EEG"),
+        ("Sampling rate", whole_rates, window_rates),
         ("Feature extraction", "Catch24 across the complete operative waveform", "Catch24 on 10-second windows advancing about 5 seconds"),
         ("Aggregation", "None", "Mean, sample SD, minimum and maximum across windows"),
         ("Features per channel", "24", "96"),
-        ("Total with EEG", "120 (96 from original four)", "480 (384 from original four)"),
+        (("Total waveform features", "120", "480") if manuscript
+         else ("Total with EEG", "120 (96 from original four)", "480 (384 from original four)")),
     ):
         row(table, values, merge=((2, 3),), compact=True)
-    row(table, ["Window stride is 500 samples at 100 Hz, 312 at 62.5 Hz, and 640 at 128 Hz. "
+    row(table, [f"Window stride is {stride_note}. "
                 "Single-window SD is missing. Undefined descriptors propagate to aggregates."],
         merge=((0, 3),), compact=True)
-    row(table, ["Catch24 descriptors"], band=True, merge=((0, 3),), compact=True)
-    row(table, ("Canonical descriptor", "Description"), band=True, merge=((0, 1), (2, 3)), compact=True)
+    row(table, ["Catch24 descriptors"], band=True, merge=((0, 3),), compact=not manuscript)
+    row(table, ("Canonical descriptor", "Description"), band=True, merge=((0, 1), (2, 3)), compact=not manuscript)
     for name, description in descriptors[["Catch24 descriptor", "Description"]].itertuples(index=False, name=None):
         row(table, (name, description), merge=((0, 1), (2, 3)), font_size=8.5, compact=True)
     note(doc, f"The preoperative feature set contained {len(clinical)} raw predictors. The number of encoded inputs varied "
@@ -322,14 +380,14 @@ def _predictors(doc, clinical, channels, descriptors):
     return 1
 
 
-def add_table_display(doc, label, frames):
+def add_table_display(doc, label, frames, *, manuscript: bool = False):
     """Append one numbered display below the caller's title and return the Word table count."""
     if label == "Table 1":
-        return _table_1(doc, *frames)
+        return _table_1(doc, *frames, manuscript=manuscript)
     if label == "Table 2":
-        return _table_2(doc, *frames)
+        return _table_2(doc, *frames, manuscript=manuscript)
     if label == "Table S1":
-        return _predictors(doc, *frames)
+        return _predictors(doc, *frames, manuscript=manuscript)
     if label == "Table S2":
         add_frame(doc, frames[0], (3.84, 1.61, 1.61))
         note(doc, "Median (first, third quartiles) or n (%) of operations. The cohorts overlap. " + AGE_NOTE

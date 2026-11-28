@@ -435,11 +435,13 @@ def _run_eeg_experiments(args: argparse.Namespace) -> int:
         from data_preparation.artifact_metadata import file_sha256
         from data_preparation.eeg import protocol_fingerprint
         from data_preparation.eeg_study import TRACK_CATALOG_NAME
+        from data_preparation.waveform_protocol import LEGACY_SAMPLING, waveform_sampling
         pilot = root / "pilot" / "protocol_freeze.json"
         if not pilot.is_file():
             raise ValueError("Run the blinded eeg-pilot before definitive EEG preparation.")
         freeze = json.loads(pilot.read_text())
-        if freeze.get("status") != "benchmarked" or freeze.get("protocol") != protocol_fingerprint():
+        if (freeze.get("status") != "benchmarked" or freeze.get("protocol") != protocol_fingerprint()
+                or freeze.get("sampling_protocol", LEGACY_SAMPLING) != waveform_sampling()):
             raise ValueError("The EEG pilot protocol or resource evidence needs verification.")
         track_catalog = pilot.parent / TRACK_CATALOG_NAME
         if not track_catalog.is_file() or ("track_catalog_sha256" in freeze

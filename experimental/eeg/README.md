@@ -32,6 +32,32 @@ The replay projected 5,088 cases passing the EEG screen. With the original four 
 
 Use `AKI_EEG_QC_PROTOCOL=eeg-qc-amplitude-v1` with the separate default root `studies/eeg-feasibility-pycatch22-1.0.2-amplitude-v1`. Set `AKI_EEG_W4_REFERENCE` to the completed strict study root. After feature extraction and the split preflight, the supervisor checks the new case identities and counts against an independent replay from the strict masks before admitting diagnostic or definitive fits. The confirmation is recorded in `control/eeg_amplitude_cohort_confirmation.json`.
 
+## Planned harmonized sampling rerun
+
+The harmonized profile uses the existing windows' preprocessing for both
+feature representations. ECG and PPG use 100 Hz after anti-alias resampling,
+Primus capnography and airway pressure use 62.5 Hz, and BIS EEG uses 128 Hz.
+The filters, amplitude-only EEG QC, 10-second windows, and aggregation remain
+as specified in [METHODS.md](../../METHODS.md#channel-specific-filtering-and-resampling).
+
+In a fresh shell with the pinned EEG environment active, select the profile:
+
+```bash
+export AKI_EEG_QC_PROTOCOL=eeg-qc-amplitude-v1
+export AKI_WAVEFORM_SAMPLING=harmonized-v1
+export AKI_ARTIFACT_ROOT=/media/volume/catch22/data/aki_prediction_project/studies/eeg-feasibility-pycatch22-1.0.2-amplitude-harmonized-v1
+python -B -m run_catch22 experiments --study-profile eeg --dry-run
+```
+
+The dry run prints the plan. When ready to execute, use `eeg-pilot` to time all
+five waveforms on short, median, and long operations before running the
+supervisor. The harmonized profile uses the frozen track catalog and
+checksum-verified CSV cache from the completed strict EEG study. Set
+`AKI_EEG_STRICT_REFERENCE` only to select a different copy of that archive.
+Historical `AKI_EEG_W4_REFERENCE` feature reuse is incompatible with the new
+rates. The supervisor confirms the EEG mask replay and validates the final
+rosters based on the new extraction before fitting.
+
 ## Commands
 
 Run these commands from the EEG upgrade worktree. The launcher uses the study root below by default and resolves every write within it.
@@ -55,6 +81,16 @@ After the pilot and candidate commit, use `bash experimental/eeg/run_study.sh` i
 Extraction defaults to one worker per available CPU, bounded by affinity, CPU quota, and remaining operations. `AKI_EXTRACTION_WORKERS` can lower that count. `AKI_EEG_DOWNLOAD_WORKERS` independently limits concurrent VitalDB downloads and defaults to four.
 
 `results/catch22/eeg_report/` contains the manuscript-layout EEG Word and PDF books, vector figure assets, source tables, paired comparisons, curve data, and numerical explanation exports. The PDF books and standalone table proofs are exported from Word with LibreOffice Writer. Set `AKI_EEG_SOFFICE` to the Writer executable if `soffice` is outside `PATH`. The figure assets remain available as standalone vector PDFs.
+
+To build the five-waveform manuscript package, select the completed amplitude-screened study as `AKI_ARTIFACT_ROOT` and use a separate output directory:
+
+```bash
+python -B -m reporting.eeg_study --artifact-root "$AKI_ARTIFACT_ROOT" \
+  --processed-dir "$AKI_ARTIFACT_ROOT/data/processed" \
+  --manuscript-output "$AKI_ARTIFACT_ROOT/results/catch22/five_waveform_manuscript"
+```
+
+This uses the original manuscript display structure with the definitive amplitude-screened results. It writes the two Word and PDF books, standalone displays, plotted data, ablation comparisons, and the display manifest using saved fits and statistics.
 
 Companion fold explanations export in separate processes. The default uses the available CPU allocation and budgets 1 GiB of available RAM per process. Each parallel worker uses one native compute thread. Set `AKI_REPORT_CPU_BUDGET` to lower the limit. To rebuild displays directly from validated saved fits and comparison tables, run the following command with the study paths set above. Use `--fold-workers 1` for a serial export.
 

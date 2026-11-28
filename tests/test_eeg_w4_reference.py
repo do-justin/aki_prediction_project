@@ -1,3 +1,6 @@
+import gzip
+
+import numpy as np
 import pytest
 
 from data_preparation import eeg_extraction as extraction
@@ -14,6 +17,27 @@ def test_w4_reference_requires_disjoint_amplitude_study(tmp_path, monkeypatch):
     monkeypatch.setenv("AKI_ARTIFACT_ROOT", str(tmp_path / "nested"))
     with pytest.raises(ValueError, match="disjoint"):
         extraction._legacy_reference()
+
+
+def test_harmonized_sampling_rejects_old_features_and_verifies_frozen_csv(tmp_path, monkeypatch):
+    monkeypatch.setenv("AKI_WAVEFORM_SAMPLING", "harmonized-v1")
+    monkeypatch.setenv("AKI_EEG_W4_REFERENCE", str(tmp_path))
+    with pytest.raises(ValueError, match="re-extracting"):
+        extraction._legacy_reference()
+
+    track = tmp_path / "sample.csv.gz"
+    track.write_bytes(gzip.compress(b"Time,Value\n0,1\n1,2\n"))
+    monkeypatch.setattr(extraction, "_cache_dir", tmp_path, raising=False)
+    monkeypatch.setattr(extraction, "_track_sources", {}, raising=False)
+    monkeypatch.setattr(extraction, "_download_failure", None, raising=False)
+    monkeypatch.setattr(extraction, "_frozen_track_hashes", {"sample": file_sha256(track)})
+    monkeypatch.setattr(extraction.requests, "get", lambda *args, **kwargs: pytest.fail("Frozen cache must be read-only"))
+    np.testing.assert_array_equal(extraction._cached_track("sample"), [1, 2])
+    track.write_bytes(gzip.compress(b"Time,Value\n0,5\n1,6\n"))
+    with pytest.raises(RuntimeError, match="Frozen VitalDB track hash mismatch"):
+        extraction._cached_track("sample")
+    with pytest.raises(RuntimeError, match="Missing or aliased"):
+        extraction._cached_track("absent")
 
 
 def test_verified_w4_reuse_recomputes_eeg_and_rejects_changed_legacy_result(tmp_path, monkeypatch):

@@ -34,6 +34,46 @@ def test_eeg_full_and_diagnostic_contrast_inventories():
     assert len(smoke) == 1 and smoke[0]["availability"] == "available"
 
 
+def test_manuscript_uses_ordinary_ablations_for_both_four_to_five_comparisons():
+    comparisons = pd.DataFrame([
+        {"reference_feature_set": ref, "candidate_feature_set": candidate,
+         "comparison_type": "eeg_increment", "designation": "primary", "delta": .02}
+        for ref, candidate in EEG_INCREMENT_PAIRS
+    ])
+    studies = {"main_shared": {"comparisons": {"paired": comparisons}}}
+    manuscript = eeg_study._ablation(studies, manuscript=True)
+    assert len(manuscript) == 2
+    assert manuscript.comparison_type.eq("ablation_parent").all()
+    assert manuscript.designation.eq("exploratory").all()
+    assert manuscript.ablation_parent.eq("W5").all()
+    assert manuscript.source_comparison_type.eq("eeg_increment").all()
+    assert manuscript.source_designation.eq("primary").all()
+    assert manuscript.delta.eq(.02).all()
+    assert len(eeg_study._ablation(studies)) == 1
+
+
+def test_manuscript_destination_preserves_existing_packages(tmp_path):
+    study = tmp_path / "study"
+    processed = study / "data/processed"
+    eeg_report = study / "results/catch22/eeg_report"
+    for path in (eeg_report, eeg_report / "subdirectory", processed, study):
+        with pytest.raises(ValueError, match="must be separate"):
+            eeg_study._manuscript_destination(path, study, processed)
+
+    original = tmp_path / "original_manuscript"
+    original.mkdir()
+    manifest = original / "display_manifest.json"
+    manifest.write_text(json.dumps({"display_layout": "manuscript-revision"}))
+    with pytest.raises(ValueError, match="Expected an empty output directory"):
+        eeg_study._manuscript_destination(original, study, processed)
+
+    manuscript = tmp_path / "five_waveform_manuscript"
+    assert eeg_study._manuscript_destination(manuscript, study, processed) == manuscript
+    manuscript.mkdir()
+    (manuscript / manifest.name).write_text(json.dumps({"display_layout": eeg_study.MANUSCRIPT_LAYOUT}))
+    assert eeg_study._manuscript_destination(manuscript, study, processed) == manuscript
+
+
 def test_eeg_plot_sources_keep_population_and_calibration_for_constant_risk():
     frame = pd.DataFrame({"caseid": [1, 2, 3], "subjectid": [10, 10, 20], "y_true": [0, 1, 1],
                           "y_prob_calibrated": [.92, .92, .92]})

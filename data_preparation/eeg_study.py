@@ -30,10 +30,17 @@ def eeg_profile() -> bool:
     return os.getenv("AKI_STUDY_PROFILE") == EEG_PROFILE
 
 
-def eeg_scope_identities() -> dict[str, str]:
+def eeg_scope_identities(*, sampling: str | None = None, amplitude: bool | None = None) -> dict[str, str]:
     from data_preparation.eeg import AMPLITUDE_PROTOCOL, qc_protocol
+    from data_preparation.waveform_protocol import HARMONIZED_SAMPLING, waveform_sampling
 
-    if qc_protocol() == AMPLITUDE_PROTOCOL:
+    sampling = waveform_sampling() if sampling is None else sampling
+    amplitude = qc_protocol() == AMPLITUDE_PROTOCOL if amplitude is None else amplitude
+    if sampling == HARMONIZED_SAMPLING:
+        if not amplitude:
+            raise ValueError("Harmonized EEG sampling requires amplitude-only EEG quality screening.")
+        return {scope: f"eeg_{scope}_amplitude_harmonized_v1" for scope in EEG_SCOPE_IDENTITIES}
+    if amplitude:
         return {scope: f"eeg_{scope}_amplitude_v1" for scope in EEG_SCOPE_IDENTITIES}
     return EEG_SCOPE_IDENTITIES
 

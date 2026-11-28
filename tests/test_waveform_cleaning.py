@@ -249,6 +249,44 @@ def test_extraction_fingerprint_records_resampling_and_rejects_changed_policy(tm
             {**fingerprint, "resampling_policy": {**fingerprint["resampling_policy"], "padtype": "constant"}})
 
 
+@pytest.mark.parametrize("channel,rate", [
+    ("SNUADC/ECG_II", 100), ("SNUADC/ECG_V5", 100), ("SNUADC/PLETH", 100),
+    ("Primus/CO2", 62.5), ("Primus/AWP", 62.5),
+])
+def test_harmonized_full_and_windowed_share_filtered_samples(monkeypatch, channel, rate):
+    spec = extraction.WAVEFORM_SPECS[channel]
+    duration = 20
+    time = np.arange(int(duration * spec["native_sr"])) / spec["native_sr"]
+    signal = np.sin(2 * np.pi * 3 * time)
+    monkeypatch.setattr(extraction, "load_and_validate_case", lambda *args: (signal, channel, None))
+    monkeypatch.setattr(extraction, "GENERATE_FULL_FEATURES", True)
+    monkeypatch.setattr(extraction, "GENERATE_WINDOWED_FEATURES", True)
+    samples = []
+
+    def record_samples(values):
+        samples.append(values.copy())
+        return {"names": ["descriptor"], "values": [float(values.mean())]}
+
+    monkeypatch.setattr(extraction, "extract_catch24", record_samples)
+    monkeypatch.setenv("AKI_WAVEFORM_SAMPLING", "harmonized-v1")
+    result, _ = extraction._process_case((1, 0, duration, channel))
+    assert all("error" not in result[mode] for mode in ("full", "windowed"))
+    assert len(samples[0]) == int(duration * rate)
+    assert len(samples[1]) == int(extraction.WIN_SEC * rate)
+    np.testing.assert_array_equal(samples[0][:len(samples[1])], samples[1])
+
+    cohort = pd.DataFrame({"caseid": [1], "opstart": [0], "opend": [duration]})
+    fingerprints = [extraction.build_extraction_fingerprint(cohort, mode) for mode in ("full", "windowed")]
+    assert all(f["sampling_protocol"] == "harmonized-v1" and f["full_target_sr"] is None for f in fingerprints)
+    assert all(f["signal_specs"][channel]["target_sr"] == rate for f in fingerprints)
+
+    samples.clear()
+    monkeypatch.delenv("AKI_WAVEFORM_SAMPLING")
+    extraction._process_case((1, 0, duration, channel))
+    assert len(samples[0]) == duration * 10
+    assert len(samples[1]) == int(extraction.WIN_SEC * rate)
+
+
 @pytest.mark.parametrize("primary", ["present", "raises", "none", "empty"])
 def test_actual_loader_prefers_primary_and_substitutes_only_loading_failures(monkeypatch, primary):
     calls = []

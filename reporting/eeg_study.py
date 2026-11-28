@@ -10,6 +10,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 
@@ -22,23 +23,28 @@ from PIL import Image
 from sklearn.metrics import precision_recall_curve, roc_curve
 
 from artifact_paths import enforce_storage_policy, get_artifact_root, get_processed_dir, get_raw_dir
-from data_preparation.artifact_metadata import file_sha256
+from data_preparation.artifact_metadata import file_sha256, metadata_path_for
 from data_preparation.cohort_scopes import selected_case_hash
+from data_preparation.eeg import AMPLITUDE_PROTOCOL
 from data_preparation.eeg_study import eeg_scope_identities
+from data_preparation.waveform_protocol import HARMONIZED_SAMPLING, LEGACY_SAMPLING
+from model_creation.split_plan import merged_branch_path
 from reporting import publication_style as style
 from reporting.cohort_flow import CohortStage
 from reporting.display_dictionary import load_display_dictionary
 from reporting.eeg_explanations import NUMERIC_FOLD_FILES
 from reporting.eeg_manuscript_figures import (
-    CALIBRATION_INPUTS, channels as _channels, contrasts as _contrast,
+    CALIBRATION_INPUTS, MANUSCRIPT_CALIBRATION_INPUTS, channels as _channels, contrasts as _contrast,
     decision_curves as _dca, discrimination as _discrimination,
 )
 from reporting.eeg_manuscript_tables import (
-    COHORT_SOURCES, PREDICTOR_DICTIONARIES, add_table_display, descriptive_tables,
+    COHORT_SOURCES, PREDICTOR_DICTIONARIES, WAVEFORM_RATE_TRACKS, add_table_display, descriptive_tables,
     performance_table, predictor_tables,
 )
 from reporting.figure_rendering import save_report_figure_bundle
-from reporting.manuscript_workspace.revise_publication import FIGURE_TITLES, add_image, document, heading
+from reporting.manuscript_workspace.revise_publication import (
+    CAPTIONS as ORIGINAL_CAPTIONS, FIGURE_TITLES, add_image, document, heading,
+)
 from reporting.manuscript_workspace.revision_data import BRANCHES, FAMILIES, IDENTITY, OUTCOMES
 from reporting.manuscript_workspace.revision_figures import cohort_flow_figure
 from results_recreation.comparisons import EEG_INCREMENT_PAIRS, load_comparison_artifacts
@@ -49,6 +55,8 @@ from results_recreation.results_analysis import PlotConfig, _calibration_bins
 from runtime_resources import resource_snapshot
 
 SCOPES = {"main_shared": "Shared AKI/ICU", "icu_waveform_sensitivity": "Broader ICU"}
+MANUSCRIPT_LAYOUT = "five-waveform-manuscript"
+CLINICAL_FLOW_SOURCE = "aki_preop_processed.csv.metadata.json"
 LABELS = {
     "pleth_only": "PPG", "ecg_only": "ECG", "co2_only": "CO₂", "awp_only": "Airway pressure", "eeg_only": "EEG",
 }
@@ -72,6 +80,15 @@ CAPTIONS = {
     "Figure S9": "Paired differences in whole-operation net benefit per 100 operations. Shading shows pointwise 95% patient-cluster intervals. P denotes preoperative inputs, W4 the original four waveforms, and W5 all five including EEG.",
     "Figure S10": "Cases nearest the indicated percentiles of whole-operation combined-model risk. Contributions add to the intercept on the calibrated log-odds scale. Preoperative-only risks use separate fits.",
 }
+MANUSCRIPT_CAPTIONS = {
+    **ORIGINAL_CAPTIONS,
+    "Figure 2": "Combined (preoperative variables and five waveforms) minus matched preoperative-only performance. "
+                + ORIGINAL_CAPTIONS["Figure 2"].split(". ", 1)[1],
+    "Figure 4": ORIGINAL_CAPTIONS["Figure 4"] + " EEG, electroencephalography.",
+    "Figure S5": ORIGINAL_CAPTIONS["Figure S5"] + " EEG, electroencephalography.",
+    "Figure S6": ORIGINAL_CAPTIONS["Figure S6"] + " EEG, electroencephalography.",
+    "Figure S10": ORIGINAL_CAPTIONS["Figure S10"] + " EEG, electroencephalography.",
+}
 
 
 def _within(path: Path, root: Path) -> Path:
@@ -82,13 +99,59 @@ def _within(path: Path, root: Path) -> Path:
 
 
 
-def _scope_inputs(artifact_root, processed, scope):
+def _saved_waveform_sampling(processed: Path, preflight: dict, eeg_protocol: dict) -> dict:
+    """Read display rates from the sidecars bound to the saved patient splits."""
+    fingerprints = {}
+    for branch in BRANCHES:
+        sidecar = _within(metadata_path_for(merged_branch_path(processed, branch)), processed)
+        content = sidecar.read_bytes()
+        if hashlib.sha256(content).hexdigest() != preflight["input_provenance_sha256"][branch]:
+            raise ValueError(f"EEG report waveform provenance hash mismatch: {sidecar}")
+        metadata = json.loads(content)
+        fingerprint = metadata.get("extraction_fingerprint", {})
+        if (metadata.get("study_profile") != "eeg" or metadata.get("branch") != branch
+                or fingerprint.get("eeg_protocol") != eeg_protocol):
+            raise ValueError(f"EEG report metadata differs from the saved branch or EEG protocol: {sidecar}")
+        fingerprints[branch] = fingerprint
+
+    protocols = {entry.get("sampling_protocol", LEGACY_SAMPLING) for entry in fingerprints.values()}
+    if len(protocols) != 1 or not protocols <= {LEGACY_SAMPLING, HARMONIZED_SAMPLING}:
+        raise ValueError("EEG report inputs must match a supported waveform sampling protocol")
+    sampling = protocols.pop()
+    rates = {}
+    for branch, fingerprint in fingerprints.items():
+        target = fingerprint["full_target_sr"]
+        if (target is None) != (sampling == HARMONIZED_SAMPLING):
+            raise ValueError(f"EEG report full-series resampling conflicts with the saved {branch} sampling protocol")
+        rates[branch] = {
+            track: (target if branch == "non_windowed" and target is not None
+                    else fingerprint["signal_specs"][track]["target_sr"])
+            for track in WAVEFORM_RATE_TRACKS[:-1]
+        }
+        rates[branch][WAVEFORM_RATE_TRACKS[-1]] = eeg_protocol[
+            "whole_rate_hz" if branch == "non_windowed" else "window_rate_hz"
+        ]
+    if sampling == HARMONIZED_SAMPLING and rates["non_windowed"] != rates["windowed"]:
+        raise ValueError("Harmonized EEG report inputs have different sampling rates across branches")
+    if any(not np.isfinite(rate) or rate <= 0 for branch in rates.values() for rate in branch.values()):
+        raise ValueError("EEG report sampling rates must be finite and positive")
+    window_slide = fingerprints["windowed"]["slide_seconds"]
+    if not np.isfinite(window_slide) or window_slide <= 0:
+        raise ValueError("EEG report window step must be finite and positive")
+    if int(window_slide * rates["windowed"][WAVEFORM_RATE_TRACKS[-1]]) != eeg_protocol["stride_samples"]:
+        raise ValueError("EEG report window step disagrees with the saved EEG stride")
+    return {"protocol": sampling, "rates_hz": rates, "window_slide_seconds": window_slide,
+            "input_provenance_sha256": preflight["input_provenance_sha256"]}
+
+
+def _scope_inputs(artifact_root, processed, scope, *, cohort_id=None):
     from model_creation.utils import EEG_FEATURE_SETS
 
     root = _within(artifact_root / "results/catch22/experiments" / scope / "nested_cv", artifact_root)
     manifest_path = _within(root / "run_manifest.json", root)
     manifest = json.loads(manifest_path.read_text())
-    cohort_id = eeg_scope_identities()[scope]
+    if cohort_id is None:
+        cohort_id = eeg_scope_identities()[scope]
     if (manifest.get("status"), manifest.get("diagnostic"), manifest.get("study_profile"),
             manifest.get("cohort_scope"), manifest.get("manifest_cohort_id")) != ("validated", False, "eeg", scope, cohort_id):
         raise ValueError(f"Expected a validated definitive EEG manifest for {scope}: {manifest_path}")
@@ -234,6 +297,62 @@ def _flow(attrition):
     return fig, pd.DataFrame(values)
 
 
+def _manuscript_flow(attrition, clinical_source):
+    outer = {stage["key"]: stage for stage in json.loads(clinical_source.read_text())["outer_flow_counts"]["stages"]}
+    audited = {stage["key"]: stage for stage in attrition["stages"]}
+    if any((outer[key]["count"], outer[key]["n_patients"]) !=
+           (audited[audit_key]["operations"], audited[audit_key]["patients"])
+           for key, audit_key in (("source", "source"), ("asa", "clinical"), ("waveforms", "four_waveform_tracks"))):
+        raise ValueError("Clinical stage counts disagree with the amplitude-study attrition audit")
+
+    main = attrition["scopes"]["main_shared"]
+    broader = attrition["scopes"]["icu_waveform_sensitivity"]
+    general_reason = ("Other anesthesia type" if outer["opend"]["count"] == outer["source"]["count"]
+                      else "General anesthesia or operation end requirement not met")
+    steps = [
+        ("source", "VitalDB operations", audited["source"], None),
+        ("general_anesthesia", "General anesthesia", {"operations": outer["general_anesthesia"]["count"],
+          "patients": outer["general_anesthesia"]["n_patients"]}, general_reason),
+        ("asa", "ASA-PS eligibility", audited["clinical"], "ASA-PS V–VI"),
+        ("eeg_track", "All five waveforms available", audited["eeg_track"], "Required waveform track unavailable"),
+        ("eeg_qc", "Usable EEG signal", audited["eeg_qc"], "EEG source or quality criteria not met"),
+        ("both_branches", "Five waveform feature records", audited["both_branches"], "Original waveform extraction failed"),
+        ("main_shared", "Final analysis cohort", main, "AKI eligibility criteria not met"),
+    ]
+    if audited["eeg_features"]["operations"] < audited["eeg_qc"]["operations"]:
+        steps.insert(-2, ("eeg_features", "EEG features in both representations", audited["eeg_features"],
+                          "EEG feature extraction failed"))
+    stages, source = [], []
+    previous = None
+    for key, title, counts, reason in steps:
+        operations, patients = counts["operations"], counts["patients"]
+        if previous is not None and operations > previous:
+            raise ValueError("Manuscript cohort flow has a nonmonotone operation count")
+        excluded = None if previous is None else previous - operations
+        stages.append(CohortStage(title=title, count=operations, n_patients=patients,
+                                  removed=excluded, removal_reason=reason))
+        source.append({"stage": key, "title": title, "operations": operations, "patients": patients,
+                       "excluded_operations": excluded, "exclusion_reason": reason})
+        previous = operations
+    outcomes = []
+    for scope, counts in (("main_shared", main), ("icu_waveform_sensitivity", broader)):
+        for outcome, record in counts["outcomes"].items():
+            source.append({"stage": scope, "outcome": outcome, "operations": counts["operations"],
+                           "patients": counts["patients"], **record})
+            if scope == "main_shared":
+                outcomes.append(f"{OUTCOMES[outcome]}: {record['positive_operations']:,} operations ({record['prevalence']:.1%})")
+    missing_track = audited["eeg_track"]["excluded_at_stage"]["operations"]
+    failures = attrition["overlapping_reasons"]["failure_reason"]
+    no_source = failures.get("no_eeg_source", {}).get("operations", 0)
+    unusable = failures.get("unusable_fraction_above_5_pct", {}).get("operations", 0)
+    if no_source + unusable > audited["eeg_qc"]["excluded_at_stage"]["operations"]:
+        raise ValueError("EEG source and quality exclusions disagree with the total")
+    caption = (f"Of operations with the four original tracks, {missing_track:,} lacked a listed EEG track. "
+               f"A further {no_source:,} lacked a readable local EEG source and {unusable:,} exceeded 5% unusable EEG. "
+               + ORIGINAL_CAPTIONS["Figure 1"] + " EEG, electroencephalography.")
+    return (cohort_flow_figure(stages, outcomes), pd.DataFrame(source)), caption
+
+
 
 def _axes(rows, cols=3, *, height=2.15):
     return plt.subplots(rows, cols, squeeze=False, figsize=(7.8, height * rows + .55), layout="constrained")
@@ -268,13 +387,20 @@ def _curve_tables(study):
 
 
 
-def _ablation(studies):
+def _ablation(studies, *, manuscript=False):
     data = pd.concat([study["comparisons"]["paired"] for study in studies.values()], ignore_index=True)
-    include = data.comparison_type.isin(["ablation", "ablation_parent"]) | (
-        data.reference_feature_set.eq(EEG_INCREMENT_PAIRS[0][0]) & data.candidate_feature_set.eq(EEG_INCREMENT_PAIRS[0][1]))
+    include = data.comparison_type.isin(["ablation", "ablation_parent"])
+    for reference, candidate in (EEG_INCREMENT_PAIRS if manuscript else EEG_INCREMENT_PAIRS[:1]):
+        include |= data.reference_feature_set.eq(reference) & data.candidate_feature_set.eq(candidate)
     selected = data[include].copy()
     selected["ablation_parent"] = np.where(selected.candidate_feature_set.str.contains("four")
                                              | selected.reference_feature_set.str.contains("four_minus"), "W4", "W5")
+    if manuscript:
+        selected["source_comparison_type"] = selected["comparison_type"]
+        selected["source_designation"] = selected["designation"]
+        selected.loc[selected.comparison_type.eq("eeg_increment"), ["comparison_type", "designation"]] = [
+            "ablation_parent", "exploratory",
+        ]
     return selected
 
 
@@ -312,8 +438,9 @@ def _pdf_renderer():
     raise RuntimeError("LibreOffice Writer is required for manuscript-layout PDF proofs. Set AKI_EEG_SOFFICE to its executable.")
 
 
-def _books(out, tables, *, pdf_renderer=None):
+def _books(out, tables, *, pdf_renderer=None, captions=CAPTIONS, manuscript=False):
     pdf_renderer = pdf_renderer or _pdf_renderer()
+    write_table = partial(add_table_display, manuscript=True) if manuscript else add_table_display
     books = {}
     with tempfile.TemporaryDirectory(prefix="eeg-word-proofs-") as temporary:
         staging = Path(temporary)
@@ -326,10 +453,10 @@ def _books(out, tables, *, pdf_renderer=None):
                 file_stem = label.replace(" ", "_")
                 if label in tables:
                     heading(doc, title, page_break=index > 0)
-                    table_count += add_table_display(doc, label, tables[label])
+                    table_count += write_table(doc, label, tables[label])
                     table_doc = document(title)
                     heading(table_doc, title)
-                    add_table_display(table_doc, label, tables[label])
+                    write_table(table_doc, label, tables[label])
                     proof_sources.append(staging / f"{file_stem}.docx")
                     table_doc.save(proof_sources[-1])
                 else:
@@ -337,7 +464,7 @@ def _books(out, tables, *, pdf_renderer=None):
                     with Image.open(image_path) as raster:
                         width = min(6.35 if label == "Figure S10" else 6.85, raster.width / style.PNG_DPI,
                                     8.65 * raster.width / raster.height)
-                    add_image(doc, label, image_path, CAPTIONS[label], page_break=index > 0, width=width)
+                    add_image(doc, label, image_path, captions[label], page_break=index > 0, width=width)
                     figure_labels.append(label)
             doc_path = out / f"{stem}.docx"
             doc.save(doc_path)
@@ -457,14 +584,18 @@ def _export_fold_sources(study, out, *, workers: int, cache=None) -> int:
     return reused
 
 
-def _write_scope_assets(study, out, scope, *, fold_workers, fold_cache=None, curves=None, whole_explanations=None):
-    from reporting.eeg_explanations import explanation_sources, heldout_figure, importance_figure, response_figure
-
-    out.mkdir(parents=True)
+def _write_scope_tables(study, out):
+    out.mkdir(parents=True, exist_ok=True)
     study["metrics"].to_csv(out / "all_metrics.csv", index=False)
     for key, name in (("paired", "paired_comparisons"), ("dca", "decision_curves"),
                       ("dca_comparisons", "paired_net_benefit"), ("delong", "delong_eligibility")):
         study["comparisons"][key].to_csv(out / f"{name}.csv", index=False)
+
+
+def _write_scope_assets(study, out, scope, *, fold_workers, fold_cache=None, curves=None, whole_explanations=None):
+    from reporting.eeg_explanations import explanation_sources, heldout_figure, importance_figure, response_figure
+
+    _write_scope_tables(study, out)
     if curves is None:
         curves = _curve_tables(study)
     for key, frame in curves.items():
@@ -504,35 +635,82 @@ def _fold_worker_count(requested: int | None) -> int:
     return min(available, budget, memory_workers, requested if requested is not None else available)
 
 
-def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | None = None) -> Path:
+def _manuscript_destination(output, artifact_root, processed, *, sampling=LEGACY_SAMPLING):
+    output = output.expanduser().resolve()
+    results = artifact_root / "results/catch22"
+    protected = (processed, artifact_root / "pilot", artifact_root / "control",
+                 *(results / part for part in ("eeg_report", "experiments", "paper")))
+    for path in protected:
+        path = path.resolve()
+        if output.is_relative_to(path) or path.is_relative_to(output):
+            raise ValueError(f"The manuscript output must be separate from the study inputs and EEG report: {output}")
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        try:
+            previous = json.loads(_within(output / "display_manifest.json", output).read_text())
+        except (OSError, ValueError):
+            previous = {}
+        if not isinstance(previous, dict) or previous.get("display_layout") != MANUSCRIPT_LAYOUT:
+            raise ValueError(f"Expected an empty output directory or an existing five-waveform manuscript: {output}")
+        if previous.get("waveform_sampling", {}).get("protocol", LEGACY_SAMPLING) != sampling:
+            raise ValueError(f"Choose a separate manuscript output for the different waveform sampling protocol: {output}")
+    return output
+
+
+def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | None = None,
+                 manuscript_output: Path | None = None) -> Path:
     from reporting.eeg_manuscript_explanations import (
         heldout_figure, importance_figure, manuscript_explanation_sources, manuscript_response_support, response_figure,
     )
 
     pdf_renderer = _pdf_renderer()
-    fold_workers = _fold_worker_count(fold_workers)
+    manuscript = manuscript_output is not None
     artifact_root = artifact_root.resolve()
     processed = _within(processed, artifact_root)
-    output = _within(artifact_root / "results/catch22/eeg_report", artifact_root)
-    enforce_storage_policy({"eeg_report": output})
-    studies = {scope: _scope_inputs(artifact_root, processed, scope) for scope in SCOPES}
+    pilot = _within(artifact_root / "pilot/protocol_freeze.json", artifact_root)
+    protocol = json.loads(pilot.read_text())["protocol"]
+    amplitude = protocol["protocol"] == AMPLITUDE_PROTOCOL
+    if manuscript and not amplitude:
+        raise ValueError("The five-waveform manuscript requires the amplitude-screened EEG study")
+    gate = _within(artifact_root / "control/eeg_split_preflight.json", artifact_root)
+    gate_bytes = gate.read_bytes()
+    gate_sha = hashlib.sha256(gate_bytes).hexdigest()
+    preflight = json.loads(gate_bytes)
+    if preflight.get("status") != "validated":
+        raise ValueError("EEG reporting requires a validated split and feature plan")
+    waveform_sampling = _saved_waveform_sampling(processed, preflight, protocol)
+    sampling = waveform_sampling["protocol"]
+    output = (_manuscript_destination(manuscript_output, artifact_root, processed, sampling=sampling) if manuscript
+              else _within(artifact_root / "results/catch22/eeg_report", artifact_root))
+    enforce_storage_policy({"five_waveform_manuscript" if manuscript else "eeg_report": output})
+    if not manuscript:
+        fold_workers = _fold_worker_count(fold_workers)
+    scope_ids = eeg_scope_identities(sampling=sampling, amplitude=amplitude)
+    studies = {scope: _scope_inputs(artifact_root, processed, scope, cohort_id=scope_ids[scope]) for scope in SCOPES}
     attrition_path = _within(processed / "eeg_attrition.json", processed)
     attrition = _attrition_sources(attrition_path, studies)
     shared = studies["main_shared"]
-    gate = _within(artifact_root / "control/eeg_split_preflight.json", artifact_root)
-    gate_sha = file_sha256(gate)
     if any(study["manifest"].get("eeg_split_preflight_sha256") != gate_sha for study in studies.values()):
         raise ValueError("EEG reporting requires the split and feature plan recorded in both run manifests")
-    pilot = _within(artifact_root / "pilot/protocol_freeze.json", artifact_root)
-    protocol = json.loads(pilot.read_text())["protocol"]
+    if manuscript:
+        confirmation = _within(artifact_root / "control/eeg_amplitude_cohort_confirmation.json", artifact_root)
+        confirmed = json.loads(confirmation.read_text())
+        if (confirmed["status"] != "confirmed" or confirmed["protocol"] != AMPLITUDE_PROTOCOL
+                or confirmed["split_preflight_sha256"] != gate_sha
+                or confirmed["case_audit_sha256"] != attrition["case_audit_sha256"]
+                or any(confirmed["scopes"][scope]["selected_case_hash"]
+                       != study["manifest"]["branch_rosters"]["non_windowed"]["selected_case_hash"]
+                       for scope, study in studies.items())):
+            raise ValueError("The amplitude cohort confirmation disagrees with the saved study")
+        clinical_source = _within(processed / CLINICAL_FLOW_SOURCE, processed)
     raw = get_raw_dir(Path(__file__).resolve().parents[1])
     table_1, table_s2 = descriptive_tables(studies, processed, attrition)
-    table_2, performance = performance_table(shared, artifact_root=artifact_root)
+    table_2, performance = performance_table(shared, artifact_root=artifact_root, manuscript=manuscript)
     table_s1 = predictor_tables(shared, extractor_version=protocol["versions"]["pycatch22"], raw=raw,
-                                eeg_protocol=protocol["protocol"])
+                                eeg_protocol=protocol["protocol"], sampling=waveform_sampling, manuscript=manuscript)
     output.mkdir(parents=True, exist_ok=True)
-    fold_fingerprint = _fold_export_fingerprint()
-    fold_caches = _published_fold_cache(output, fold_fingerprint)
+    if not manuscript:
+        fold_fingerprint = _fold_export_fingerprint()
+        fold_caches = _published_fold_cache(output, fold_fingerprint)
     with tempfile.TemporaryDirectory(prefix=".building-", dir=output) as work, style.style_context():
         out = Path(work)
         tables = {"Table 1": (table_1,), "Table 2": (table_2,), "Table S1": table_s1, "Table S2": (table_s2,)}
@@ -545,19 +723,25 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         shutil.copyfile(attrition_path.with_name("eeg_operation_attrition.csv"), out / "eeg_operation_attrition.csv")
         shutil.copyfile(gate, out / "eeg_split_and_feature_plan.json")
         shutil.copyfile(pilot, out / "eeg_protocol_freeze.json")
-        _save_figure(*_figure_args(_flow(attrition), out, "Figure 1"))
-        _save_figure(*_figure_args(_contrast({"main_shared": shared}, icu_only=False), out, "Figure 2"))
-        _save_figure(*_figure_args(_contrast(studies, icu_only=True), out, "Figure S7"))
+        if manuscript:
+            shutil.copyfile(confirmation, out / confirmation.name)
+            flow, flow_caption = _manuscript_flow(attrition, clinical_source)
+            captions = {**MANUSCRIPT_CAPTIONS, "Figure 1": flow_caption}
+        else:
+            flow, captions = _flow(attrition), CAPTIONS
+        _save_figure(*_figure_args(flow, out, "Figure 1"))
+        _save_figure(*_figure_args(_contrast({"main_shared": shared}, icu_only=False, manuscript=manuscript), out, "Figure 2"))
+        _save_figure(*_figure_args(_contrast(studies, icu_only=True, manuscript=manuscript), out, "Figure S7"))
         for label, metric in (("Figure S5", "auprc"), ("Figure S6", "auroc")):
-            _save_figure(*_figure_args(_channels(shared, metric), out, label))
+            _save_figure(*_figure_args(_channels(shared, metric, manuscript=manuscript), out, label))
         curves = _curve_tables(shared)
         for label, kind in (("Figure 3", "roc"), ("Figure S3", "pr"), ("Figure S4", "calibration")):
-            _save_figure(*_figure_args(_discrimination(curves, "non_windowed", kind), out, label))
-        curves["risk_support"].loc[lambda df: df.branch.eq("non_windowed") & df.feature_set.isin(CALIBRATION_INPUTS)].to_csv(
-            out / "Figure_S4.risk_support.csv", index=False,
-        )
+            _save_figure(*_figure_args(_discrimination(curves, "non_windowed", kind, manuscript=manuscript), out, label))
+        calibration_inputs = MANUSCRIPT_CALIBRATION_INPUTS if manuscript else CALIBRATION_INPUTS
+        curves["risk_support"].loc[lambda df: df.branch.eq("non_windowed") & df.feature_set.isin(calibration_inputs)
+                                  ].to_csv(out / "Figure_S4.risk_support.csv", index=False)
         for label, paired in (("Figure S8", False), ("Figure S9", True)):
-            _save_figure(*_figure_args(_dca(shared, "non_windowed", paired=paired), out, label))
+            _save_figure(*_figure_args(_dca(shared, "non_windowed", paired=paired, manuscript=manuscript), out, label))
         explanations = manuscript_explanation_sources(shared, "non_windowed")
         for label, build in (("Figure 4", importance_figure), ("Figure 5", response_figure),
                              ("Figure S10", heldout_figure)):
@@ -565,10 +749,13 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         manuscript_response_support(explanations).to_csv(out / "Figure_5.training_support.csv", index=False)
         explanations["case_ledger"].to_csv(out / "Figure_S10.case_ledger.csv", index=False)
         explanations["case_terms"].to_csv(out / "Figure_S10.case_terms.csv", index=False)
-        ablations = _ablation(studies)
+        ablations = _ablation(studies, manuscript=manuscript)
         ablations.to_csv(out / "ablation_comparisons.csv", index=False)
         for scope, study in studies.items():
             companion = out / "companion" / scope
+            if manuscript:
+                _write_scope_tables(study, companion)
+                continue
             _write_scope_assets(study, companion, scope, fold_workers=fold_workers,
                                 fold_cache=fold_caches.get(scope), curves=curves if scope == "main_shared" else None,
                                 whole_explanations=({key: value for key, value in explanations.items() if not key.startswith("manuscript_")}
@@ -577,11 +764,10 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
             if scope == "icu_waveform_sensitivity":
                 for metric in ("auprc", "auroc"):
                     _save_figure(*_figure_args(_channels(study, metric), companion, f"channel_{metric}"))
-        books = _books(out, tables, pdf_renderer=pdf_renderer)
+        books = _books(out, tables, pdf_renderer=pdf_renderer, captions=captions, manuscript=manuscript)
         ledger = {"study_profile": "eeg", "books": books, "style_sha256": style.STYLE_SHA256,
-                  "display_layout": "manuscript-revision",
-                  "eeg_protocol": protocol, "split_preflight_sha256": gate_sha,
-                  "fold_export_fingerprint": fold_fingerprint,
+                  "display_layout": MANUSCRIPT_LAYOUT if manuscript else "manuscript-revision",
+                  "eeg_protocol": protocol, "waveform_sampling": waveform_sampling, "split_preflight_sha256": gate_sha,
                   "delta_convention": "Candidate minus reference. Lower Brier scores indicate better performance.",
                   "intervals": "Patient-cluster percentile intervals conditional on saved fits. Ablations are nominal and exploratory.",
                   "descriptive_sources": {str(processed / name): file_sha256(processed / name)
@@ -600,6 +786,17 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
                                                       for ps in study["predictions"].values()}}
                               for scope, study in studies.items()},
                   "files_sha256": {str(path.relative_to(out)): file_sha256(path) for path in sorted(out.rglob("*")) if path.is_file()}}
+        if manuscript:
+            ledger["captions"] = captions
+            ledger["amplitude_confirmation"] = {"file": str(confirmation), "sha256": file_sha256(confirmation)}
+            ledger["descriptive_sources"][str(clinical_source)] = file_sha256(clinical_source)
+            ledger["rendering_sources_sha256"] = {
+                f"reporting/{name}": file_sha256(Path(__file__).with_name(name)) for name in (
+                    "eeg_study.py", "eeg_manuscript_figures.py", "eeg_manuscript_tables.py", "eeg_manuscript_explanations.py",
+                )
+            }
+        else:
+            ledger["fold_export_fingerprint"] = fold_fingerprint
         for path in sorted(out.rglob("*")):
             if path.is_file():
                 destination = _within(output / path.relative_to(out), output)
@@ -624,8 +821,11 @@ def main():
     parser.add_argument("--processed-dir", type=Path, default=get_processed_dir(project))
     parser.add_argument("--fold-workers", type=int,
                         help="Maximum fold export processes (default: available report CPU budget)")
+    parser.add_argument("--manuscript-output", type=Path,
+                        help="Write a separate five-waveform manuscript package from the amplitude-screened study")
     args = parser.parse_args()
-    print(build_report(args.artifact_root, args.processed_dir, fold_workers=args.fold_workers))
+    print(build_report(args.artifact_root, args.processed_dir, fold_workers=args.fold_workers,
+                       manuscript_output=args.manuscript_output))
 
 
 if __name__ == "__main__":
