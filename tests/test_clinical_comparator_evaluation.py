@@ -1,0 +1,254 @@
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+from results_recreation.clinical_comparator_evaluation import (
+    ScopeUnavailableError,
+    _bootstrap_rank_metrics,
+    _expected_keys,
+    evaluate_scope,
+    load_scope_predictions,
+)
+from results_recreation.metrics_summary import PredictionSet, _generate_bootstrap_indices
+
+
+@pytest.fixture
+def study_inputs():
+    case_ids = [1, 2, 3, 4, 5, 6]
+    patients = [100, 100, 101, 102, 103, 104]
+    scope = "main_shared"
+    predictions = {}
+    for key in _expected_keys(scope):
+        family, outcome, branch, feature_set = key
+        frame = pd.DataFrame({
+            "caseid": case_ids,
+            "subjectid": patients,
+            "y_true": [0, 1, 0, 1, 0, 0] if outcome == "any_aki" else [1, 0, 0, 1, 0, 1],
+            "repeat_id": [0] * 6,
+            "outer_fold_id": [0, 0, 1, 2, 3, 4],
+            "y_prob_calibrated": [0.9, 0.7, 0.8, 0.3, 0.09, 0.1],
+            "threshold": [0.8, 0.8, 0.45, 0.25, 0.1, 0.6],
+        })
+        frame["y_pred_label"] = frame.y_prob_calibrated.ge(frame.threshold).astype(int)
+        predictions[key] = PredictionSet(
+            Path("test.csv"), frame.sample(frac=1, random_state=5), 0.5, outcome, branch, feature_set,
+            family, "catch22", scope, "nested_cv", "definitive",
+        )
+
+    rows = []
+    values = {
+        "asa": [2, 3, 2, 4, 1, 1],
+        "sim_aki": [0.04, 0.17, 0.08, None, 0.1, 0.01],
+        "sas": [4, 8, 5, 7, 9, None],
+    }
+    for comparator, raw_scores in values.items():
+        for case, patient, score in zip(case_ids, patients, raw_scores, strict=True):
+            risk = 10 - score if comparator == "sas" and score is not None else score
+            positive = None if score is None else risk >= {"asa": 3, "sim_aki": 0.1, "sas": 3}[comparator]
+            rows.append({
+                "caseid": case, "subjectid": patient, "comparator": comparator,
+                "status": "missing" if score is None else "available",
+                "reasons": "invalid_x|missing_y" if score is None else None,
+                "score": score, "risk_score": risk, "positive": None if positive is None else int(positive),
+            })
+    return scope, pd.DataFrame(rows).sample(frac=1, random_state=1), predictions
+
+
+def test_matched_metrics_patient_draws_and_fixed_thresholds(study_inputs):
+    scope, scores, predictions = study_inputs
+    metrics, deltas, coverage = evaluate_scope(scope, scores, predictions, n_bootstrap=25)
+    assert len(metrics) == 40
+    assert len(deltas) == 72
+    assert len(coverage) == 4
+    sim = coverage[(coverage.outcome == "any_aki") & (coverage.comparator == "sim_aki")].iloc[0]
+    assert (sim.n_operations, sim.n_patients, sim.n_events, sim.n_event_patients) == (5, 4, 1, 1)
+    assert (sim.n_source_operations, sim.n_source_patients, sim.n_source_events, sim.n_source_event_patients) == (6, 5, 2, 2)
+    assert sim.retained_fraction == pytest.approx(5 / 6)
+    assert json.loads(sim.excluded_reasons) == {"invalid_x": 1, "missing_y": 1}
+
+    clinical = metrics[metrics.model_type.eq("clinical_score")]
+    assert clinical.loc[clinical.comparator.ne("sim_aki"), "brier"].isna().all()
+    assert clinical.loc[clinical.comparator.eq("sim_aki"), "brier"].notna().all()
+    sas = clinical[clinical.comparator.eq("sas")].iloc[0]
+    assert (sas.tp, sas.fp, sas.tn, sas.fn, sas.threshold) == (2, 1, 2, 0, 7)
+
+    same_subset = metrics[(metrics.outcome == "any_aki") & (metrics.comparator == "sim_aki")]
+    assert same_subset.bootstrap_draw_sha256.nunique() == 1
+    ml = same_subset[same_subset.model_type.eq("xgboost")].iloc[0]
+    assert (ml.tp, ml.fp, ml.tn, ml.fn) == (0, 2, 2, 1)
+    delta = deltas[(deltas.outcome == "any_aki") & (deltas.comparator == "sim_aki") & (deltas.metric == "ap")]
+    assert delta.n_bootstrap_valid.eq(same_subset.iloc[0].ap_n_bootstrap_valid).all()
+    assert delta.bootstrap_draw_sha256.eq(ml.bootstrap_draw_sha256).all()
+    sim_ap = same_subset.loc[same_subset.model_type.eq("clinical_score"), "ap"].item()
+    np.testing.assert_allclose(delta.delta, ml.ap - sim_ap)
+    regenerated = evaluate_scope(scope, scores.iloc[::-1], dict(reversed(list(predictions.items()))), n_bootstrap=25)
+    for actual, expected in zip(regenerated, (metrics, deltas, coverage), strict=True):
+        pd.testing.assert_frame_equal(actual, expected)
+
+
+def test_bootstrap_rank_matches_sklearn_with_ties_and_cluster_multiplicities():
+    truth = np.array([1, 0, 0, 1, 0])
+    risk = np.array([0.7, 0.7, 0.1, 0.7, 0.4])
+    subjects = pd.DataFrame({"subjectid": [1, 1, 2, 2, 3], "y_true": truth})
+    draws = _generate_bootstrap_indices(subjects, 81, stratified=False, seed=0)
+    assert any(len(set(sample)) < len(sample) for sample in draws)
+    for sample in draws:
+        assert np.count_nonzero(sample == 0) == np.count_nonzero(sample == 1)
+        assert np.count_nonzero(sample == 2) == np.count_nonzero(sample == 3)
+    expected = []
+    for rows in draws:
+        sampled_truth, sampled_risk = truth[rows], risk[rows]
+        ap = average_precision_score(sampled_truth, sampled_risk) if sampled_truth.any() else np.nan
+        roc = roc_auc_score(sampled_truth, sampled_risk) if np.unique(sampled_truth).size == 2 else np.nan
+        expected.append([ap, roc])
+    np.testing.assert_allclose(_bootstrap_rank_metrics(truth, [risk], draws)[0], expected, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [("duplicate", "one score row"), ("wrong_patient", "Score patients differ"), ("wrong_class", "fixed classification")],
+)
+def test_rejects_mismatched_scores(study_inputs, change, error):
+    scope, scores, predictions = study_inputs
+    if change == "duplicate":
+        scores = pd.concat([scores, scores.iloc[[0]]], ignore_index=True)
+    elif change == "wrong_patient":
+        scores.loc[scores.index[0], "subjectid"] = 201
+    else:
+        scores.loc[scores.comparator.eq("asa") & scores.score.eq(3), "positive"] = 0
+    with pytest.raises(ValueError, match=error):
+        evaluate_scope(scope, scores, predictions, n_bootstrap=4)
+
+
+def test_rejects_saved_predictions_with_fold_disagreement(study_inputs):
+    scope, scores, predictions = study_inputs
+    key = ("xgboost", "any_aki", "non_windowed", "preop_only")
+    frame = predictions[key].df.copy()
+    frame.loc[frame.caseid.eq(3), "outer_fold_id"] = 2
+    predictions[key] = replace(predictions[key], df=frame)
+    with pytest.raises(ValueError, match="labels or folds differ"):
+        evaluate_scope(scope, scores, predictions, n_bootstrap=4)
+
+    frame.loc[frame.caseid.eq(1), "outer_fold_id"] = 2
+    with pytest.raises(ValueError, match="patients crossing outer folds"):
+        evaluate_scope(scope, scores, predictions, n_bootstrap=4)
+
+
+def test_unavailable_and_single_class_comparators_are_reported(study_inputs):
+    scope, scores, predictions = study_inputs
+    scores.loc[scores.comparator.eq("sas"), "status"] = "missing"
+    scores.loc[scores.comparator.eq("sim_aki") & scores.caseid.isin([2, 4]), "status"] = "missing"
+    metrics, deltas, coverage = evaluate_scope(scope, scores, predictions, n_bootstrap=4)
+    assert coverage.loc[coverage.comparator.eq("sas"), "status"].item() == "unavailable"
+    assert coverage.loc[coverage.comparator.eq("sim_aki"), "status"].item() == "single_class"
+    assert not metrics.comparator.eq("sas").any()
+    sim_deltas = deltas[deltas.comparator.eq("sim_aki")]
+    assert sim_deltas.delta.isna().all()
+    assert sim_deltas.n_bootstrap_valid.eq(0).all()
+
+
+def test_scope_unavailable_before_loading_any_predictions(tmp_path, monkeypatch):
+    from reporting import eeg_study
+
+    monkeypatch.setattr(eeg_study, "_scope_inputs", lambda *args, **kwargs: pytest.fail("Opened an unsealed scope"))
+    with pytest.raises(ScopeUnavailableError, match="Missing definitive EEG run manifest"):
+        load_scope_predictions(tmp_path, "main_shared")
+
+    root = tmp_path / "results/catch22/experiments/main_shared/nested_cv"
+    root.mkdir(parents=True)
+    manifest = root / "run_manifest.json"
+    manifest.write_text(json.dumps({"status": "running"}))
+    with pytest.raises(ScopeUnavailableError, match="is running"):
+        load_scope_predictions(tmp_path, "main_shared")
+
+    manifest.write_text(json.dumps({"status": "validated", "study_profile": "eeg", "diagnostic": True}))
+    with pytest.raises(ValueError, match="native amplitude-harmonized definitive"):
+        load_scope_predictions(tmp_path, "main_shared")
+
+
+def test_scope_unavailable_while_comparison_inventory_is_pending(tmp_path, monkeypatch):
+    from reporting import eeg_study
+
+    monkeypatch.setattr(eeg_study, "_scope_inputs", lambda *args, **kwargs: pytest.fail("Opened an unsealed scope"))
+    root = tmp_path / "results/catch22/experiments/main_shared/nested_cv"
+    (root / "tables").mkdir(parents=True)
+    (root / "run_manifest.json").write_text(json.dumps({
+        "status": "validated", "diagnostic": False, "study_profile": "eeg", "cohort_scope": "main_shared",
+        "validation_scheme": "nested_cv", "manifest_cohort_id": "eeg_main_shared_amplitude_harmonized_v1",
+    }))
+    comparison = root / "tables/comparison_inventory.json"
+    with pytest.raises(ScopeUnavailableError, match="Missing definitive EEG comparison inventory"):
+        load_scope_predictions(tmp_path, "main_shared")
+    comparison.write_text(json.dumps({"comparison_status": "partial"}))
+    with pytest.raises(ScopeUnavailableError, match="comparisons are incomplete"):
+        load_scope_predictions(tmp_path, "main_shared")
+    comparison.write_text(json.dumps({"comparison_status": None}))
+    with pytest.raises(ValueError, match="Unknown EEG comparison inventory status") as exc:
+        load_scope_predictions(tmp_path, "main_shared")
+    assert not isinstance(exc.value, ScopeUnavailableError)
+
+
+def test_scope_load_uses_only_verified_whole_operation_configurations(tmp_path, monkeypatch, study_inputs):
+    from data_preparation.artifact_metadata import file_sha256
+    from reporting import eeg_study
+
+    def write(relative, data):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+        return path
+
+    scope, _, predictions = study_inputs
+    preflight = write("control/eeg_split_preflight.json", {"status": "validated"})
+    protocol = {"protocol": "eeg-qc-amplitude-v1"}
+    write("pilot/protocol_freeze.json", {
+        "protocol": protocol, "sampling_protocol": "harmonized-v1",
+        "inventory_sha256": "inventory", "track_catalog_sha256": "tracks",
+    })
+    write("data/processed/eeg_attrition.json", {"case_audit_sha256": "case-audit"})
+    confirmation = {
+        "status": "confirmed", "protocol": protocol["protocol"], "sampling_protocol": "harmonized-v1",
+        "split_preflight_sha256": file_sha256(preflight), "case_audit_sha256": "case-audit",
+        "scopes": {scope: {"selected_case_hash": "roster"}},
+        "source_fingerprints": {
+            "track_catalog_sha256": "tracks", "source_hashes": {"vitaldb_inventory_sha256": "inventory"},
+        },
+    }
+    write("control/eeg_amplitude_cohort_confirmation.json", confirmation)
+    root = "results/catch22/experiments/main_shared/nested_cv"
+    write(f"{root}/run_manifest.json", {
+        "status": "validated", "diagnostic": False, "study_profile": "eeg", "cohort_scope": scope,
+        "validation_scheme": "nested_cv", "manifest_cohort_id": "eeg_main_shared_amplitude_harmonized_v1",
+        "eeg_split_preflight_sha256": file_sha256(preflight), "study_identity": {},
+        "branch_rosters": {"non_windowed": {"selected_case_hash": "roster"}},
+    })
+    write(f"{root}/tables/comparison_inventory.json", {"comparison_status": "complete"})
+
+    monkeypatch.setattr(eeg_study, "_saved_waveform_sampling", lambda *args: {
+        "protocol": "harmonized-v1", "waveform_source": "physionet-vitaldb-1.0.0-native",
+    })
+    extra = ("ebm", "any_aki", "windowed", "eeg_only")
+    metric_rows = [
+        dict(zip(("model_type", "outcome", "branch", "feature_set"), key, strict=True), prediction_content_hash="/".join(key))
+        for key in predictions
+    ]
+    monkeypatch.setattr(eeg_study, "_scope_inputs", lambda *args, **kwargs: {
+        "predictions": predictions | {extra: None}, "metrics": pd.DataFrame(metric_rows),
+    })
+    monkeypatch.setattr(eeg_study, "_attrition_sources", lambda *args: None)
+    selected, provenance = load_scope_predictions(tmp_path, scope)
+    assert selected.keys() == predictions.keys()
+    assert set(provenance["prediction_content_sha256"]) == {"/".join(key) for key in predictions}
+    assert provenance["selected_case_hash"] == "roster"
+    assert provenance["native_inventory_sha256"] == "inventory"
+
+    confirmation["source_fingerprints"]["source_hashes"]["vitaldb_inventory_sha256"] = "unrelated"
+    write("control/eeg_amplitude_cohort_confirmation.json", confirmation)
+    monkeypatch.setattr(eeg_study, "_scope_inputs", lambda *args, **kwargs: pytest.fail("Opened a mixed scope"))
+    with pytest.raises(ValueError, match="cohort confirmation disagrees"):
+        load_scope_predictions(tmp_path, scope)

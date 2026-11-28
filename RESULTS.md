@@ -80,6 +80,13 @@ runs, altered predictions, stale intervals, mixed study identities, or a pooled
 prediction file inconsistent with its verified fold union. Explicit `--legacy`
 reading supports historical artifacts but does not certify them as definitive.
 
+## Supplemental clinical score benchmarks
+
+The opt-in [clinical comparator protocol](results_recreation/clinical_comparators.md)
+uses the native five-waveform study's confirmed roster and validated outer-test
+predictions. It writes a separate study's audit, scores and matched performance
+tables.
+
 ## Study reporting exports
 
 See the [display rebuild guide](reporting/manuscript_workspace/README.md) for
