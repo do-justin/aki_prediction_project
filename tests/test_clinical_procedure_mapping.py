@@ -72,6 +72,57 @@ def test_context_resolves_relevant_procedure_evidence():
 
 
 @pytest.mark.parametrize(
+    ("diagnosis", "expected"),
+    [
+        ("Sigmoid colon cancer", True),
+        ("Suspected renal cell carcinoma", True),
+        ("History of sigmoid colon cancer", None),
+        ("Nonmetastatic sigmoid colon cancer", None),
+        ("Nonmetastatic lung cancer", None),
+        ("Bronchiectasis and sigmoid colon cancer", None),
+        ("Abnormal chest CT, lung nodule", None),
+    ],
+)
+def test_thoracic_metastasectomy_corroborates_a_recorded_primary(diagnosis, expected):
+    mapped = classify_procedure({
+        "opname": "Metastasectomy", "department": "Thoracic surgery", "dx": diagnosis,
+    })
+    assert mapped["cancer_surgery"] is expected
+    assert mapped["major_abdominal_surgery"] is False
+
+
+@pytest.mark.parametrize(
+    ("operation", "diagnosis", "cancer"),
+    [
+        ("Whipple procedure", "Duodenal cancer", True),
+        ("Pylorus preserving pancreaticoduodenectomy", "Adenocarcinoma of the duodenum", True),
+        ("Whipple procedure", "Duodenal ulcer with sigmoid colon cancer", None),
+        ("Whipple procedure", "Duodenal mass", None),
+        ("Distal pancreatectomy", "Duodenal cancer", None),
+        ("Transverse colectomy", "Colon cancer, transverse", True),
+        ("Segmental resection of colon", "Sigmoid colon cancer", True),
+        ("Total pancreatectomy", "Pancreatic cancer", True),
+        ("Pancreatosplenectomy", "Pancreatic cancer", True),
+        ("Splenectomy", "Idiopathic thrombocytopenic purpura", False),
+        ("Total proctocolectomy", "Familial adenomatous polyposis", False),
+        ("Hemihepatectomy", "Intrahepatic duct stonewithout obstruction", False),
+        ("Splenectomy", "Bronchiectasis", None),
+    ],
+)
+def test_v2_named_abdominal_resections_and_documented_indications(operation, diagnosis, cancer):
+    mapped = classify_procedure({"opname": operation, "dx": diagnosis})
+    assert mapped["cancer_surgery"] is cancer
+    assert mapped["major_abdominal_surgery"] is True
+    assert mapped["major_noncardiac"] is True
+
+
+def test_lung_resection_with_documented_nonmalignant_indication():
+    assert classify_procedure({
+        "opname": "Lung lobectomy", "dx": "Bronchiectasis",
+    })["cancer_surgery"] is False
+
+
+@pytest.mark.parametrize(
     ("operation", "diagnosis", "nephrectomy", "transplant", "dialysis"),
     [
         ("Donor nephrectomy", "Kidney donor", True, False, None),

@@ -103,3 +103,26 @@ def test_supplement_renders_matched_and_unavailable_panels(tmp_path):
     assert document.tables[0].rows[2].cells[4].text == "+0.020 (-0.030 to 0.100)"
     assert "62.5% coverage" in manuscript.read_text()
     assert "no scorable operations among 8 operations" in manuscript.read_text()
+
+
+def test_procedure_queue_ranks_annotation_only_cases_and_skips_exclusions():
+    def operation(name, status, *reasons):
+        return {
+            "opname": name, "dx": "unknown", "optype": "others",
+            "approach": "open", "department": "general surgery",
+            "procedure": {"major_noncardiac": None, "cancer_surgery": None},
+            "sim_aki": {"status": status, "reasons": reasons},
+        }
+
+    annotation = "cancer_surgery_missing_or_invalid"
+    rows = [
+        operation("Lung resection", "missing", annotation, "age_missing_or_invalid"),
+        operation("lung resection", "missing", annotation, "age_missing_or_invalid"),
+        operation("Thyroid resection", "missing", annotation),
+        operation("Donor nephrectomy", "ineligible", annotation, "nephrectomy"),
+        operation("Colectomy", "missing", "anemia_missing_or_invalid"),
+    ]
+    queue = command._procedure_queue(rows)
+    assert queue["opname"].tolist() == ["thyroid resection", "lung resection"]
+    assert queue["operations"].tolist() == [1, 2]
+    assert queue["annotation_only_operations"].tolist() == [1, 0]

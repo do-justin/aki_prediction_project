@@ -1,4 +1,4 @@
-# VitalDB clinical comparator protocol v1
+# VitalDB clinical comparator protocol v2
 
 This supplemental analysis benchmarks three clinical instruments against saved
 five-waveform model predictions. The whole-operation comparisons use the
@@ -40,12 +40,19 @@ The versioned procedure mapping uses `dx`, `opname`, and contextual
 `optype`, `approach`, and `department`. Cancer surgery requires an operative
 indication of confirmed or suspected malignancy. VitalDB's recorded diagnosis
 has no verified assignment timestamp and serves as a proxy for the operative
-indication. Major abdominal surgery requires intraperitoneal access and organ resection.
-Conflicting or indeterminate evidence remains unknown. Review frequent
-unknowns and representative positive, negative and conflicting patterns
-without consulting outcomes. Record the effect and rationale of any corrected
-rule in a new frozen protocol. This mapping is deterministic and receives
-author review separately from performance analysis.
+indication. Major abdominal surgery requires intraperitoneal access and organ
+resection. The v2 dictionary uses reviewed procedure names and anatomically
+corroborated indications. An exact thoracic metastasectomy can corroborate an
+active malignancy recorded at a distant primary site. A named
+pancreaticoduodenectomy can corroborate an explicitly duodenal malignancy
+because that operation includes duodenal resection. Generic nodules, ambiguous
+operation extent, and conflicts remain unknown.
+
+The review queue prioritizes cases where the procedure mapping is the only
+barrier to scoring. Review those records using dated preoperative indications
+or operative reports before consulting outcomes. The v1 audit remains
+available under its original study root and commit `53715cd`. Use a separate
+root for each frozen mapping revision.
 
 **Surgical Apgar.** Use recorded EBL in mL, retaining documented zero and
 excluding missing, negative and nonfinite amounts. Use original scalar
@@ -87,7 +94,7 @@ studies=/media/volume/catch22/data/aki_prediction_project/studies
 comparator_args=(
   --study-root "$studies/eeg-vitaldb-native-amplitude-harmonized-v1"
   --raw-dir /media/volume/catch22/projects/aki_prediction_project/data/raw
-  --output-root "$studies/vitaldb-clinical-comparators-v1"
+  --output-root "$studies/vitaldb-clinical-comparators-v2"
 )
 python -B -m results_recreation.clinical_comparators audit "${comparator_args[@]}"
 python -B -m results_recreation.clinical_comparators score "${comparator_args[@]}"
@@ -128,3 +135,5 @@ python -B -m results_recreation.clinical_comparators evaluate "${comparator_args
 5. [Lavezzo et al. ASA and SAS operating points in postoperative ICU planning](https://pmc.ncbi.nlm.nih.gov/articles/PMC11995668/).
 6. [VitalDB parameter definitions](https://vitaldb.net/docs/?documentId=OpenDataset/Overview.md) and [PhysioNet release](https://physionet.org/content/vitaldb/1.0.0/).
 7. [VitalDB metrology atlas cuff measurement analysis and open implementation](https://vitaldb.metrology-atlas.org/examples/cuff-vs-arterial.html).
+8. [NCI description of the organs resected during pancreaticoduodenectomy](https://www.cancer.gov/publications/dictionaries/cancer-terms/def/whipple-procedure).
+9. [NCI definition of metastasectomy](https://www.cancer.gov/publications/dictionaries/cancer-terms/def/metastasectomy).

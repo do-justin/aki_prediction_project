@@ -31,7 +31,7 @@ from results_recreation import clinical_score_functions as scores
 
 
 REPO = Path(__file__).resolve().parents[1]
-PROTOCOL_VERSION = "vitaldb-clinical-comparators-v1"
+PROTOCOL_VERSION = "vitaldb-clinical-comparators-v2"
 SCOPES = {
     "main_shared": ("asa", "sim_aki", "sas"),
     "icu_waveform_sensitivity": ("asa", "sas"),
@@ -244,26 +244,32 @@ def _native_sample(inputs: BlindedInputs, size: int) -> list[dict]:
 def _procedure_queue(cases: list[dict]) -> pd.DataFrame:
     fields = ["dx", "opname", "optype", "approach", "department"]
     flags = ["cancer_surgery", "major_abdominal_surgery", "major_noncardiac"]
+    annotation_reasons = {
+        "cancer_surgery_missing_or_invalid", "major_abdominal_surgery_missing_or_invalid",
+        "major_noncardiac_unknown",
+    }
     grouped = {}
     for case in cases:
-        if case["procedure"]["major_noncardiac"] is False or not any(
-            case["procedure"][key] is None for key in flags
-        ):
+        reasons = set(case["sim_aki"]["reasons"])
+        if case["sim_aki"]["status"] != "missing" or not reasons.intersection(annotation_reasons):
             continue
-        key = tuple(procedures.normalize_procedure_text(case[field]) or "" for field in fields)
+        key = tuple(procedures.normalize_procedure_text(case[field]) for field in fields)
         entry = grouped.setdefault(key, {
             **{name: value for name, value in zip(fields, key)},
             **{f"source_{field}": _json_ready(case[field]) for field in fields},
             **case["procedure"],
             "operations": 0,
+            "annotation_only_operations": 0,
         })
         entry["operations"] += 1
+        entry["annotation_only_operations"] += int(reasons <= annotation_reasons)
     columns = fields + [f"source_{field}" for field in fields] + flags + [
         "nephrectomy", "kidney_transplant", "known_dialysis", "mapping_rationale",
-        "operations",
+        "operations", "annotation_only_operations",
     ]
     return pd.DataFrame(grouped.values(), columns=columns).sort_values(
-        ["operations", *fields], ascending=[False, *([True] * len(fields))],
+        ["annotation_only_operations", "operations", *fields],
+        ascending=[False, False, *([True] * len(fields))],
     )
 
 

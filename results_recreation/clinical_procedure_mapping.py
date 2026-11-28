@@ -20,8 +20,12 @@ import re
 import unicodedata
 
 
-PROCEDURE_MAPPING_VERSION = "vitaldb-sim-aki-procedures-v1"
+PROCEDURE_MAPPING_VERSION = "vitaldb-sim-aki-procedures-v2"
 PROCEDURE_FIELDS = ("dx", "opname", "optype", "approach", "department")
+_WHIPPLE_OPERATIONS = (
+    "pancreaticoduodenectomy", "pancreatoduodenectomy",
+    "pylorus preserving pancreaticoduodenectomy", "whipple procedure",
+)
 
 
 @dataclass(frozen=True)
@@ -47,8 +51,9 @@ def _procedure_dictionary() -> dict[str, Procedure]:
         "colorectal": """
             abdominoperineal resection|anterior resection|cecectomy|colectomy|
             colorectal resection|extended hemicolectomy|hartmann procedure|
-            hemicolectomy|ileocecectomy|low anterior resection|subtotal colectomy|
-            total colectomy|total proctocolectomy|ultralow anterior resection
+            hemicolectomy|ileocecectomy|low anterior resection|segmental resection of colon|
+            subtotal colectomy|total colectomy|total proctocolectomy|transverse colectomy|
+            ultralow anterior resection
         """,
         "stomach": """
             distal gastrectomy|gastric wedge resection|gastrectomy|
@@ -61,11 +66,11 @@ def _procedure_dictionary() -> dict[str, Procedure]:
             liver sectionectomy|liver segmentectomy|liver transplantation
         """,
         "liver donor": "donor hepatectomy",
-        "pancreas and bile duct": """
-            distal pancreatectomy|pancreatectomy|pancreaticoduodenectomy|
-            partial pancreatectomy|pylorus preserving pancreaticoduodenectomy|
-            spleen preserving distal pancreatectomy|whipple procedure
-        """,
+        "pancreas and bile duct": "|".join((
+            "distal pancreatectomy", "pancreatectomy", "pancreatosplenectomy",
+            "partial pancreatectomy", "spleen preserving distal pancreatectomy",
+            "total pancreatectomy", *_WHIPPLE_OPERATIONS,
+        )),
         "biliary": "extended cholecystectomy",
         "small bowel": "small bowel segmental resection|small bowel resection",
         "gynecology": "total abdominal hysterectomy|abdominal hysterectomy",
@@ -215,6 +220,32 @@ _SITE_WORDS = {
     "vascular": r"arteri[a-z]*|varicose vein|aneurysm|aort[a-z]*|atherosclerosis",
 }
 _SITE_MATCH = {site: re.compile(rf"\b(?:{words})\b") for site, words in _SITE_WORDS.items()}
+_DUODENAL_MALIGNANCY = re.compile(
+    r"\b(?:duodenal (?:cancer|malignancy|malignant (?:neoplasm|tumou?r)|[a-z]*carcinoma)|"
+    r"(?:cancer|malignancy|malignant (?:neoplasm|tumou?r)|[a-z]*carcinoma) of (?:the )?duodenum)\b"
+)
+_NEGATED_METASTASES = re.compile(r"\b(?:non ?metastatic|(?:no|without) metastas(?:is|es))\b")
+
+# Use the exact reviewed indications only after checking for any malignancy.
+# The source uses both the joined and separated spellings of "stone without".
+_NONMALIGNANT_INDICATIONS = {
+    "colorectal": {"familial adenomatous polyposis"},
+    "liver": {
+        "intrahepatic duct stone with obstruction", "intrahepatic duct stone without obstruction",
+        "intrahepatic duct stonewithout obstruction",
+    },
+    "lung": {
+        "bronchiectasis", "fibrothorax", "giant bullae of lung",
+        "hamartoma of lung", "hamartoma of lung left", "hamartoma of lung right", "pulmonary hamartoma",
+    },
+    "pancreas and bile duct": {"chronic pancreatitis"},
+    "spleen": {"idiopathic thrombocytopenic purpura"},
+}
+_NONMALIGNANT_MENTION = re.compile(
+    r"\b(?:"
+    + "|".join(sorted(re.escape(dx) for group in _NONMALIGNANT_INDICATIONS.values() for dx in group))
+    + r")\b"
+)
 
 
 def _find_operation(operation, optype, approach, department):
@@ -246,6 +277,9 @@ def _cancer_indication(dx, operation, procedure):
     corroborated = bool(_SITE_MATCH[procedure.site].search(dx))
     malignant = bool(_MALIGNANCY.search(dx))
     benign = bool(_BENIGN.search(dx))
+    thoracic_metastasectomy = procedure.rationale == "thoracic_metastasectomy"
+    if thoracic_metastasectomy and not malignant:
+        return None, "thoracic_metastasectomy_without_recorded_malignancy"
     if malignant:
         if _NON_ACTIVE_MALIGNANCY.search(dx):
             if benign and corroborated and _NON_INDICATION.search(operation):
@@ -253,11 +287,23 @@ def _cancer_indication(dx, operation, procedure):
             return None, "malignancy_timing_or_current_status_uncertain"
         if benign:
             return None, "mixed_benign_and_malignant_indications"
+        # NCI Dictionary of Cancer Terms. Metastasectomy removes metastases
+        # from a primary that can be at a different site. A Whipple resects
+        # the duodenum as well as pancreatic tissue.
+        if thoracic_metastasectomy:
+            if _NEGATED_METASTASES.search(dx) or _NONMALIGNANT_MENTION.search(dx):
+                return None, "thoracic_metastasectomy_with_conflicting_indication"
+            return True, "thoracic_metastasectomy_with_recorded_malignancy"
         if corroborated and not _NON_INDICATION.search(operation) and procedure.site != "liver donor":
             return True, "active_or_suspected_malignancy_with_matching_procedure"
+        if (_APPROACH_PREFIX.sub("", operation) in _WHIPPLE_OPERATIONS
+                and _DUODENAL_MALIGNANCY.search(dx) and not _NONMALIGNANT_MENTION.search(dx)):
+            return True, "duodenal_malignancy_with_pancreaticoduodenectomy"
         return None, "malignancy_without_matching_operative_indication"
     if corroborated and benign:
         return False, "recorded_benign_indication_with_matching_procedure"
+    if dx in _NONMALIGNANT_INDICATIONS.get(procedure.site, ()):
+        return False, "recorded_nonmalignant_diagnosis_with_matching_resection_site"
     if procedure.rationale == "vascular_or_dialysis_access_procedure" and _RENAL_DISEASE.search(dx):
         return False, "recorded_renal_disease_with_access_procedure"
     return None, "recorded_indication_unknown_or_unmatched"
