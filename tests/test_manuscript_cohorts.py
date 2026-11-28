@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -89,8 +90,11 @@ def test_step01_records_source_flow_without_deduplicating_operations(tmp_path, m
     monkeypatch.setattr(construction, "COHORT_FILE", output)
     monkeypatch.setattr(construction, "COHORT_FLOW_COUNTS_FILE", tmp_path / "flow.json")
     monkeypatch.setattr(construction, "DEPARTMENTS", None)
-    monkeypatch.setattr(construction, "_restrict_to_required_waveforms",
-                        lambda frame: (frame.loc[frame.caseid.isin([1, 2])].copy(), []))
+    available = {name: {1, 2} for name in construction.MANDATORY_WAVEFORMS}
+    available.update({"SNUADC/ECG_II": {1}, "SNUADC/ECG_V5": {2}})
+    inventory = SimpleNamespace(available_cases=available.__getitem__,
+                                digest="inventory", release_sha256="release")
+    monkeypatch.setattr(construction, "load_inventory", lambda *_: inventory)
     construction.main()
     metadata = load_artifact_metadata(output)
     stages = metadata["outer_flow_counts"]["stages"]
@@ -98,6 +102,8 @@ def test_step01_records_source_flow_without_deduplicating_operations(tmp_path, m
     assert [stage["count"] for stage in stages] == [6, 6, 6, 4, 3, 2]
     assert [stage["n_patients"] for stage in stages] == [5, 5, 5, 3, 2, 1]
     assert metadata["outer_flow_counts"]["source_file"] == str(clinical_path)
+    assert metadata["source_hashes"]["vitaldb_inventory_sha256"] == inventory.digest
+    assert metadata["source_hashes"]["vitaldb_waveform_release_sha256"] == inventory.release_sha256
     assert pd.read_csv(output)["subjectid"].tolist() == [10, 10]
 
 
@@ -388,10 +394,15 @@ def test_branch_rosters_record_intersections_without_changing_branch_populations
 
 
 def test_prepared_reuse_validates_sources_content_and_scope_rosters(tmp_path, monkeypatch):
-    clinical, labs = tmp_path / "clinical.csv", tmp_path / "labs.csv"
-    clinical.write_text("clinical source snapshot\n")
-    labs.write_text("lab source snapshot\n")
-    hashes = {"clinical_data_sha256": file_sha256(clinical), "lab_data_sha256": file_sha256(labs)}
+    sources = {
+        "clinical_data_sha256": tmp_path / "clinical.csv",
+        "lab_data_sha256": tmp_path / "labs.csv",
+        "vitaldb_inventory_sha256": tmp_path / "inventory.json",
+        "vitaldb_waveform_release_sha256": tmp_path / "SHA256SUMS.txt",
+    }
+    for source in sources.values():
+        source.write_text(f"Frozen {source.name} snapshot\n")
+    hashes = {name: file_sha256(source) for name, source in sources.items()}
     frame = _cohort()
     frame["opstart"], frame["opend"] = 0, 100
     for column in PREOP_REQUIRED_COLUMNS:
@@ -399,7 +410,8 @@ def test_prepared_reuse_validates_sources_content_and_scope_rosters(tmp_path, mo
             frame[column] = 0
     cohort_path = tmp_path / "cohort.csv"
     frame.to_csv(cohort_path, index=False)
-    write_artifact_metadata(cohort_path, artifact_role=STEP_01_COHORT_ARTIFACT, available_columns=frame.columns)
+    write_artifact_metadata(cohort_path, artifact_role=STEP_01_COHORT_ARTIFACT, available_columns=frame.columns,
+                            extra_metadata={"source_hashes": hashes})
     preop, full, windowed = tmp_path / "preop.csv", tmp_path / "full.csv", tmp_path / "windowed.csv"
     frame.to_csv(preop, index=False)
     write_artifact_metadata(preop, artifact_role=STEP_03_PREOP_ARTIFACT, available_columns=frame.columns,
@@ -412,14 +424,22 @@ def test_prepared_reuse_validates_sources_content_and_scope_rosters(tmp_path, mo
                                 extra_metadata={"source_hashes": hashes, "data_sha256": file_sha256(path),
                                                 "upstream_schema_version": ARTIFACT_SCHEMA_VERSIONS[STEP_03_PREOP_ARTIFACT],
                                                 "branch": branch, "extraction_fingerprint": build_extraction_fingerprint(
-                                                    frame, "full" if branch == "non_windowed" else "windowed"),
+                                                    frame, "full" if branch == "non_windowed" else "windowed",
+                                                    source_hashes=hashes),
                                                 "cohort_scopes": {scope: build_cohort_manifest(frame, scope, branch)
                                                                   for scope in ("main_shared", "icu_waveform_sensitivity")}})
-    sources = {"clinical_data_sha256": clinical, "lab_data_sha256": labs}
     validate_prepared_artifacts(preop, paths, cohort_path=cohort_path, source_paths=sources)
     # Saved-artifact replay remains valid when research sources are unavailable.
     validate_prepared_artifacts(preop, paths, cohort_path=cohort_path,
                                 source_paths={"clinical_data_sha256": tmp_path / "absent.csv"})
+    # Relocating the artifacts cannot bypass their native input provenance.
+    cohort_metadata = load_artifact_metadata(cohort_path)
+    stripped = json.loads(json.dumps(cohort_metadata))
+    del stripped["source_hashes"]["vitaldb_inventory_sha256"]
+    metadata_path_for(cohort_path).write_text(json.dumps(stripped))
+    with pytest.raises(ArtifactCompatibilityError, match="Missing local VitalDB source identities"):
+        validate_prepared_artifacts(preop, paths, cohort_path=cohort_path)
+    metadata_path_for(cohort_path).write_text(json.dumps(cohort_metadata))
     # Reuse cannot bypass the Step 02 contract merely because merged CSVs exist.
     windowed_metadata = load_artifact_metadata(windowed)
     for field, incompatible_value in (
@@ -468,16 +488,24 @@ def test_prepared_reuse_validates_sources_content_and_scope_rosters(tmp_path, mo
         validate_prepared_artifacts(None, paths, cohort_path=cohort_path)
     frame.to_csv(full, index=False)
     metadata_path_for(full).write_text(json.dumps(original_metadata))
-    labs.write_text("changed lab snapshot\n")
-    with pytest.raises(ArtifactCompatibilityError, match="Raw source changed"):
-        validate_prepared_artifacts(preop, paths, cohort_path=cohort_path, source_paths=sources)
-    labs.write_text("lab source snapshot\n")
-    metadata = load_artifact_metadata(full)
-    metadata["source_hashes"]["lab_data_sha256"] = "different"
-    metadata_path_for(full).write_text(json.dumps(metadata))
-    with pytest.raises(ArtifactCompatibilityError, match="disagree on raw source"):
+    for name in ("lab_data_sha256", "vitaldb_inventory_sha256"):
+        source = sources[name]
+        original_bytes = source.read_bytes()
+        source.write_text("changed source snapshot\n")
+        with pytest.raises(ArtifactCompatibilityError, match="Raw source changed"):
+            validate_prepared_artifacts(preop, paths, cohort_path=cohort_path, source_paths=sources)
+        source.write_bytes(original_bytes)
+
+    # Agreement across downstream artifacts is insufficient if their cohort used different inputs.
+    prepared_metadata = {path: load_artifact_metadata(path) for path in (preop, full, windowed)}
+    for path, saved in prepared_metadata.items():
+        mismatched = {**saved, "source_hashes": {**hashes, "vitaldb_inventory_sha256": "different"}}
+        metadata_path_for(path).write_text(json.dumps(mismatched))
+    with pytest.raises(ArtifactCompatibilityError, match="disagree with cohort raw source"):
         validate_prepared_artifacts(preop, paths, cohort_path=cohort_path)
-    metadata["source_hashes"] = hashes
+    for path, saved in prepared_metadata.items():
+        metadata_path_for(path).write_text(json.dumps(saved))
+    metadata = load_artifact_metadata(full)
     metadata["cohort_scopes"]["main_shared"]["caseids"] = [3]
     metadata_path_for(full).write_text(json.dumps(metadata))
     with pytest.raises(ArtifactCompatibilityError, match="roster/count metadata mismatch"):

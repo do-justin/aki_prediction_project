@@ -13,9 +13,14 @@ from data_preparation.waveform_protocol import HARMONIZED_SAMPLING, LEGACY_SAMPL
 BASELINE_REPO = Path("/home/exouser/projects/aki_prediction_project")
 PRESERVATION_ROOT = Path("/home/exouser/codex-handoffs/joms-manuscript-pre-eeg-2026-11-25")
 ORIGINAL_EEG_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-feasibility-v1"
-DEFAULT_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-feasibility-pycatch22-1.0.2-v1"
-AMPLITUDE_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-feasibility-pycatch22-1.0.2-amplitude-v1"
-HARMONIZED_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-feasibility-pycatch22-1.0.2-amplitude-harmonized-v1"
+HISTORICAL_EEG_ROOTS = tuple(DEFAULT_ARTIFACT_ROOT / "studies" / name for name in (
+    "eeg-feasibility-pycatch22-1.0.2-v1", "eeg-feasibility-pycatch22-1.0.2-amplitude-v1",
+    "eeg-feasibility-pycatch22-1.0.2-amplitude-harmonized-v1",
+))
+DEFAULT_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-vitaldb-native-v1"
+AMPLITUDE_STUDY_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-vitaldb-native-amplitude-v1"
+HARMONIZED_STRICT_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-vitaldb-native-harmonized-v1"
+HARMONIZED_AMPLITUDE_ROOT = DEFAULT_ARTIFACT_ROOT / "studies/eeg-vitaldb-native-amplitude-harmonized-v1"
 DEFAULT_RAW_ROOT = DEFAULT_MEDIA_ROOT / "projects/aki_prediction_project/data/raw"
 LAYOUT_OVERRIDES = {
     "DATA_DIR": "data", "PROCESSED_DIR": "data/processed",
@@ -25,21 +30,23 @@ LAYOUT_OVERRIDES = {
 
 
 def strict_reference_root() -> Path:
-    return Path(os.getenv("AKI_EEG_STRICT_REFERENCE") or os.getenv("AKI_EEG_W4_REFERENCE")
-                or DEFAULT_STUDY_ROOT).expanduser().resolve()
+    default = HARMONIZED_STRICT_ROOT if waveform_sampling() == HARMONIZED_SAMPLING else DEFAULT_STUDY_ROOT
+    return Path(os.getenv("AKI_EEG_W4_REFERENCE") or default).expanduser().resolve()
 
 
 def _require_isolation(root: Path, paths: dict[str, Path], raw: Path) -> None:
     from data_preparation.eeg import AMPLITUDE_PROTOCOL, qc_protocol
+    from data_preparation.vitaldb_native import inventory_path
 
     amplitude = qc_protocol() == AMPLITUDE_PROTOCOL
     harmonized = waveform_sampling() == HARMONIZED_SAMPLING
-    protected = [raw, DEFAULT_RAW_ROOT, BASELINE_REPO, PRESERVATION_ROOT, ORIGINAL_EEG_ROOT,
-                 DEFAULT_STUDY_ROOT if amplitude else AMPLITUDE_STUDY_ROOT,
+    current_root = ((HARMONIZED_AMPLITUDE_ROOT if amplitude else HARMONIZED_STRICT_ROOT) if harmonized
+                    else (AMPLITUDE_STUDY_ROOT if amplitude else DEFAULT_STUDY_ROOT))
+    native_roots = (DEFAULT_STUDY_ROOT, AMPLITUDE_STUDY_ROOT, HARMONIZED_STRICT_ROOT, HARMONIZED_AMPLITUDE_ROOT)
+    protected = [raw, inventory_path(raw).resolve(), DEFAULT_RAW_ROOT, BASELINE_REPO,
+                 PRESERVATION_ROOT, ORIGINAL_EEG_ROOT, *HISTORICAL_EEG_ROOTS,
+                 *(path for path in native_roots if path != current_root),
                  *DEFAULT_STUDY_ROOT.parent.glob("manuscript-*")]
-    protected.append(AMPLITUDE_STUDY_ROOT if harmonized else HARMONIZED_STUDY_ROOT)
-    if amplitude and (harmonized or os.getenv("AKI_EEG_STRICT_REFERENCE")):
-        protected.append(strict_reference_root())
     if amplitude and (reference := os.getenv("AKI_EEG_W4_REFERENCE")):
         protected.append(Path(reference).expanduser().resolve())
     for name, path in {"study_root": root, **paths}.items():
@@ -63,13 +70,13 @@ def configure_environment(*, dry_run: bool = False, root_override: Path | None =
 
     if version("pycatch22") != "1.0.2":
         raise ValueError("This EEG upgrade worktree requires the pinned pycatch22 1.0.2 candidate environment.")
+    if version("vitaldb") != "1.7.2":
+        raise ValueError("Native EEG extraction requires the pinned VitalDB 1.7.2 environment.")
     amplitude = qc_protocol() == AMPLITUDE_PROTOCOL
-    harmonized = waveform_sampling() == HARMONIZED_SAMPLING
-    if harmonized and not amplitude:
-        raise ValueError("Harmonized EEG sampling requires AKI_EEG_QC_PROTOCOL=eeg-qc-amplitude-v1.")
-    if harmonized and os.getenv("AKI_EEG_W4_REFERENCE"):
-        raise ValueError("Remove AKI_EEG_W4_REFERENCE for harmonized extraction. Use AKI_EEG_STRICT_REFERENCE for raw tracks and EEG masks.")
-    default = HARMONIZED_STUDY_ROOT if harmonized else AMPLITUDE_STUDY_ROOT if amplitude else DEFAULT_STUDY_ROOT
+    if waveform_sampling() == HARMONIZED_SAMPLING:
+        default = HARMONIZED_AMPLITUDE_ROOT if amplitude else HARMONIZED_STRICT_ROOT
+    else:
+        default = AMPLITUDE_STUDY_ROOT if amplitude else DEFAULT_STUDY_ROOT
     root = (root_override or Path(os.getenv("AKI_ARTIFACT_ROOT", default))).expanduser()
     if root.is_symlink():
         raise ValueError(f"EEG study root may not be a symbolic link: {root}")
@@ -94,8 +101,6 @@ def configure_environment(*, dry_run: bool = False, root_override: Path | None =
     reference = PRESERVATION_ROOT / "studies/manuscript-core-v1/data/processed/aki_features_master_wide.csv"
     if reference.is_file():
         os.environ.setdefault("AKI_EEG_MANUSCRIPT_REFERENCE", str(reference))
-    if harmonized:
-        os.environ["AKI_EEG_TRACK_CATALOG"] = str(strict_reference_root() / "data/processed/eeg_source_tracks.csv")
     if not dry_run:
         from artifact_paths import enforce_storage_policy
         enforce_storage_policy({"eeg_study": root, **paths})
@@ -137,22 +142,35 @@ def _pilot_plot(caseid, loaded, path: Path) -> None:
     plt.close(figure)
 
 
+def _init_pilot_worker(inventory):
+    global _pilot_inventory
+    _pilot_inventory = inventory
+
+
 def _benchmark_case(task):
-    from data_preparation.eeg import extract_eeg_case
+    from data_preparation.eeg import EEG_TRACKS, extract_eeg_case
+    from data_preparation.vitaldb_native import open_case
 
     caseid, start, end, raw = task
     started = perf_counter()
-    _, timings, qc = extract_eeg_case(caseid, start, end, raw)
-    if waveform_sampling() == HARMONIZED_SAMPLING:
-        from data_preparation.eeg_extraction import _extract_original_waveforms
+    harmonized = waveform_sampling() == HARMONIZED_SAMPLING
+    if harmonized:
+        from data_preparation.step_02_catch_22 import COMPARATOR_TRACKS, MANDATORY_WAVEFORMS, _native_comparator
 
-        results, legacy_timings = _extract_original_waveforms(caseid, start, end)
+        names = (*EEG_TRACKS, *COMPARATOR_TRACKS)
+    else:
+        names = EEG_TRACKS
+    prepared = open_case(_pilot_inventory, caseid, names, start, end)
+    _, timings, qc = extract_eeg_case(caseid, start, end, raw, prepared=prepared)
+    if harmonized:
+        channel_records = [_native_comparator(*prepared, caseid, start, end, channel)
+                           for channel in MANDATORY_WAVEFORMS]
         timings.update({
-            "original_four_full_seconds": sum(row.get("process_full", 0) for row in legacy_timings.values()),
-            "original_four_windowed_seconds": sum(row.get("process_windowed", 0) for row in legacy_timings.values()),
-            "original_four_both_success": all(set(branches) == {"full", "windowed"}
-                                             and all("error" not in row for row in branches.values())
-                                             for branches in results.values()),
+            "original_four_full_seconds": sum(t.get("process_full", 0) for _, t, _ in channel_records),
+            "original_four_windowed_seconds": sum(t.get("process_windowed", 0) for _, t, _ in channel_records),
+            "original_four_both_success": all(set(rows) == {"full", "windowed"}
+                                             and all("error" not in row for row in rows.values())
+                                             for rows, _, _ in channel_records),
         })
     return {"caseid": caseid, "source": qc.get("selected_source"), "qc_status": qc["status"],
             "failure_reason": qc.get("failure_reason"), "full_status": qc["branch_status"]["full"],
@@ -170,21 +188,23 @@ def run_pilot(args) -> int:
     if harmonized:
         os.environ.update(GENERATE_FULL_FEATURES="True", GENERATE_WINDOWED_FEATURES="True")
     from data_preparation.artifact_metadata import file_sha256
-    from data_preparation.eeg import EEG_FALLBACK, EEG_WAVEFORM, load_clean_eeg, protocol_fingerprint
+    from data_preparation.eeg import EEG_FALLBACK, EEG_TRACKS, EEG_WAVEFORM, load_clean_eeg, protocol_fingerprint
     from data_preparation.eeg_study import available_cases, track_catalog, valid_operation_times, write_csv, write_json
     from data_preparation.inputs import MANDATORY_WAVEFORMS, RAW_DIR, WAVEFORM_SUBSTITUTIONS
+    from data_preparation.vitaldb_native import load_inventory, open_case
     import numpy as np
     import pandas as pd
 
     pilot = root / "pilot"
     pilot.mkdir(exist_ok=True)
-    catalog = track_catalog(pilot, create=True)
+    inventory = load_inventory(RAW_DIR)
+    catalog = track_catalog(pilot, inventory=inventory, create=True)
     clinical = pd.read_csv(RAW_DIR / "clinical_data.csv", usecols=["caseid", "opstart", "opend", "ane_type", "asa"])
     general = clinical["ane_type"].astype("string").str.strip().str.casefold().eq("general")
     allowed_asa = ~clinical["asa"].astype("string").str.strip().str.upper().isin({"5", "5.0", "6", "6.0", "V", "VI"})
     clinical = clinical[general & allowed_asa & valid_operation_times(clinical)].copy()
     original_four = set.intersection(*(available_cases(
-        catalog, (channel, *WAVEFORM_SUBSTITUTIONS.get(channel, ())), suffix=True
+        catalog, (channel, *WAVEFORM_SUBSTITUTIONS.get(channel, ()))
     ) for channel in MANDATORY_WAVEFORMS))
     eeg1 = available_cases(catalog, (EEG_WAVEFORM,))
     eeg2 = available_cases(catalog, (EEG_FALLBACK,))
@@ -211,7 +231,8 @@ def run_pilot(args) -> int:
         if caseid in used:
             continue
         used.add(caseid)
-        loaded = load_clean_eeg(caseid, row["opstart"], row["opend"], RAW_DIR)
+        prepared = open_case(inventory, caseid, EEG_TRACKS, row["opstart"], row["opend"])
+        loaded = load_clean_eeg(caseid, row["opstart"], row["opend"], RAW_DIR, prepared=prepared)
         _pilot_plot(caseid, loaded, pilot / f"{caseid}_raw_clean.png")
         qc_path = pilot / f"{caseid}_qc.json"
         if not qc_path.is_file():
@@ -230,21 +251,17 @@ def run_pilot(args) -> int:
             ordered = sorted(options, key=lambda item: (item[2] - item[1], item[0]))
             tasks.append(ordered[len(ordered) // 2])
     worker_count = max(1, len(tasks))
-    initializer, initargs = None, ()
-    if harmonized:
-        from data_preparation.eeg_extraction import _init_worker, _raw_track_reference
-
-        initializer = _init_worker
-        initargs = (pilot, None, None, None, _raw_track_reference())
     sampling_metadata = {"sampling_protocol": sampling} if harmonized else {}
-    with ProcessPoolExecutor(max_workers=worker_count, initializer=initializer, initargs=initargs) as pool:
+    with ProcessPoolExecutor(max_workers=worker_count, initializer=_init_pilot_worker, initargs=(inventory,)) as pool:
         futures = {}
         for task in tasks:
             caseid = task[0]
             path = pilot / f"{caseid}_benchmark.json"
             if path.is_file():
                 cached = json.loads(path.read_text())
-                if (cached.get("protocol") == protocol_fingerprint() and cached.get("interval") == list(task[1:3])
+                if (cached.get("protocol") == protocol_fingerprint()
+                        and cached.get("interval") == list(task[1:3])
+                        and cached.get("inventory_sha256") == inventory.digest
                         and cached.get("sampling_protocol", LEGACY_SAMPLING) == sampling):
                     rows[caseid].update(cached["summary"])
                     continue
@@ -254,8 +271,10 @@ def run_pilot(args) -> int:
             summary, qc = future.result()
             rows[caseid].update(summary)
             write_json(pilot / f"{caseid}_qc.json", qc)
-            write_json(pilot / f"{caseid}_benchmark.json", {"protocol": protocol_fingerprint(), **sampling_metadata,
-                                                            "interval": [start, end], "summary": summary})
+            write_json(pilot / f"{caseid}_benchmark.json", {"protocol": protocol_fingerprint(),
+                                                            **sampling_metadata,
+                                                            "interval": [start, end], "summary": summary,
+                                                            "inventory_sha256": inventory.digest})
             print(f"Pilot benchmark {rows[caseid]['stratum']} {caseid}: {summary['full_status']} / "
                   f"{summary['windowed_status']} ({summary['elapsed_seconds']:.1f}s, "
                   f"{summary['peak_rss_kib'] / 1024:.0f} MiB peak)", flush=True)
@@ -268,7 +287,8 @@ def run_pilot(args) -> int:
     write_json(pilot / "protocol_freeze.json", {"status": status, "protocol": protocol_fingerprint(),
                                                **sampling_metadata,
                                                "cases": len(rows), "workers": worker_count, "missing_benchmark_strata": missing,
-                                               "track_catalog_sha256": file_sha256(pilot / "eeg_source_tracks.csv")})
+                                               "track_catalog_sha256": file_sha256(pilot / "eeg_source_tracks.csv"),
+                                               "inventory_sha256": inventory.digest})
     if missing:
         raise ValueError(f"Pilot had no qualifying extraction in {', '.join(missing)}. Increase the blinded sample.")
     return 0

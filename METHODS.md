@@ -222,7 +222,7 @@ filter the complete operative segment, resample to the channel target rate, then
 extract whole-case or windowed features. Filtering is not repeated separately
 inside each window.
 
-The loader uses `vitaldb.load_case(..., interval=1/native_sr)`. ECG II is attempted
+The manuscript loader used `vitaldb.load_case(..., interval=1/native_sr)`. ECG II is attempted
 first; V5 is tried only if loading fails or returns an empty/missing signal.
 A loaded II signal that later fails quality checks does not trigger a V5 retry.
 Feature rows retain the requested `SNUADC/ECG_II` channel key even when V5 was
@@ -244,6 +244,20 @@ or streaming predictions.
   maximum contiguous-gap duration
 - empty or nonfinite filtered/resampled signals fail extraction explicitly
 
+### Native waveform source for new runs
+
+New core and EEG extractions read the verified PhysioNet VitalDB 1.0.0
+recordings through the local native reader. One case read supplies the requested
+tracks. The `Case started` event anchors their shared clock. Native samples are
+placed at their recorded rate on the case-relative grid after verifying
+clinical and recorded operation bounds. The reader leaves absent samples and
+conflicting overlaps missing and recognizes native missing codes before applying
+physical scaling. The same crop, missingness threshold, filter bands, target
+rates and window definitions apply. SNUADC recordings stored at 100 Hz are
+filtered at 100 Hz. The extraction fingerprint records the native source and
+Catch24 1.0.2. Source and extractor differences can change feature values, so
+native extractions use a separate study root.
+
 ### Channel-specific filtering and resampling
 
 Channels use `scipy.signal.butter(N=4, ..., output="sos")` at the configured
@@ -254,8 +268,8 @@ forward-backward application affect the resulting filter order/response.
 
 | Channel | VitalDB source | Native grid (Hz) | Butterworth design | Windowed rate (Hz) | Legacy whole-case rate (Hz) |
 | --- | --- | ---: | --- | ---: | ---: |
-| PPG | `SNUADC/PLETH` | 500 | Bandpass 0.1–10 Hz | 100 | 10 |
-| ECG | `SNUADC/ECG_II`, loading fallback `SNUADC/ECG_V5` | 500 | Bandpass 0.5–40 Hz | 100 | 10 |
+| PPG | `SNUADC/PLETH` | 500, some local files 100 | Bandpass 0.1–10 Hz | 100 | 10 |
+| ECG | `SNUADC/ECG_II`, loading fallback `SNUADC/ECG_V5` | 500, some local files 100 | Bandpass 0.5–40 Hz | 100 | 10 |
 | CO2 | `Primus/CO2` | 62.5 | Low-pass 8 Hz | 62.5 | 10 |
 | Airway pressure | `Primus/AWP` | 62.5 | Low-pass 12 Hz | 62.5 | 10 |
 
@@ -281,7 +295,7 @@ signals too short for its required padding.
 The existing quality rules do not implement a separate spike/saturation detector
 or a blanket amplitude-based exclusion.
 
-For the planned harmonized five-waveform study, whole-operation and windowed
+For the native harmonized five-waveform study, whole-operation and windowed
 Catch24 use the same filtered samples at 100 Hz for ECG and PPG and 62.5 Hz for
 Primus capnography and airway pressure. Raw BIS EEG remains at 128 Hz in both
 representations, with the amplitude-screened QC and 0.5–50 Hz filter. The

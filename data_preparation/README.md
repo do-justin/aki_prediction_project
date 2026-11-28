@@ -8,6 +8,24 @@ are in `WAVEFORM_SPECS` in `waveform_processing.py`. Steps 01–05 write metadat
 sidecars that are validated before artifact reuse; Step 02 records a separate
 extraction fingerprint for each enabled branch.
 
+## Local VitalDB input
+
+Activate the `aki_prediction_project_vitaldb_offline` Conda environment. Set
+`RAW_DIR` to the extracted PhysioNet VitalDB 1.0.0 release, including
+`SHA256SUMS.txt`, `vital_files/`, and the clinical and lab CSVs. On this VM:
+
+```bash
+export RAW_DIR=/media/volume/catch22/projects/aki_prediction_project/data/raw
+python -m data_preparation.vitaldb_inventory --raw-dir "$RAW_DIR"
+```
+
+This one-time command verifies the release and writes
+`vitaldb-1.0.0.inventory.json` beside the raw directory. Use
+`AKI_VITALDB_INVENTORY` to select a different inventory path. Steps 01 and 02
+use the verified local inventory and recordings. Set `AKI_ARTIFACT_ROOT` to a
+fresh study root for each new native extraction. The frozen manuscript and EEG checkouts provide their
+original CSV-era replay paths.
+
 ## Stages
 
 Run these commands in order in the activated project environment:
@@ -39,10 +57,11 @@ definitions are implemented in `step_01_cohort_construction.py` and
 ## Real-data smoke
 
 Run this research diagnostic only when requested, with a fresh or empty
-`SMOKE_ROOT`. It reads source data and contacts VitalDB:
+`SMOKE_ROOT` and a verified inventory for `--raw-source-dir`. It runs offline
+from the local release:
 
 ```bash
-python -m run_catch22 smoke
+python -m run_catch22 smoke --raw-source-dir "$RAW_DIR"
 ```
 
 It runs Steps 01–05 on a trimmed cohort and writes to the isolated smoke root.

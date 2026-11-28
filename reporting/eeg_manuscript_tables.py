@@ -24,6 +24,7 @@ from data_preparation.eeg import AMPLITUDE_PROTOCOL, EEG_WAVEFORM, PROTOCOL
 
 COHORT_SOURCES = ("aki_pleth_ecg_co2_awp.csv", "aki_preop_processed.csv")
 PREDICTOR_DICTIONARIES = ("clinical_parameters.csv", "lab_parameters.csv")
+NATIVE_WAVEFORM_SOURCE = "physionet-vitaldb-1.0.0-native"
 WAVEFORM_RATE_TRACKS = (*[spec[1].split(";", 1)[0] for spec in CHANNEL_SPECS.values()], EEG_WAVEFORM)
 WAVEFORM_RATE_LABELS = ("ECG", "PPG", "CO₂", "airway pressure", "EEG")
 INPUT_CONFIGURATIONS = {
@@ -235,6 +236,10 @@ def predictor_tables(study, *, extractor_version, raw: Path, sampling, eeg_proto
         "128 Hz", "0.5–50 Hz band-pass",
     ))
     channels = pd.DataFrame(waveforms, columns=["Waveform", "VitalDB track", "Original sampling rate", "Filter"])
+    waveform_source = sampling.get("waveform_source")
+    if waveform_source == NATIVE_WAVEFORM_SOURCE:
+        channels.loc[channels["VitalDB track"].str.startswith("SNUADC/"), "Original sampling rate"] = "100 or 500 Hz"
+    channels.attrs["waveform_source"] = waveform_source
     channels.attrs["eeg_protocol"] = eeg_protocol
     rates = sampling["rates_hz"]
     for column, branch in (("Whole-operation rate", "non_windowed"), ("Windowed rate", "windowed")):
@@ -326,6 +331,7 @@ def _predictors(doc, clinical, channels, descriptors, *, manuscript):
                         unit.removeprefix("Categorical. ").removeprefix("Continuous, "), source), compact=True)
     row(table, ["Waveform sources and preprocessing"], band=True, merge=((0, 3),), compact=True)
     eeg_protocol = channels.attrs.get("eeg_protocol")
+    native = channels.attrs.get("waveform_source") == NATIVE_WAVEFORM_SOURCE
     whole_rates = _rate_summary(channels["Whole-operation rate"].tolist(), manuscript=manuscript)
     window_rates = _rate_summary(channels["Windowed rate"].tolist(), manuscript=manuscript)
     strides = [f"{samples}{' samples' if i == 0 else ''} at {rate}"
@@ -336,12 +342,14 @@ def _predictors(doc, clinical, channels, descriptors, *, manuscript):
     for values in channels.itertuples(index=False, name=None):
         row(table, values, compact=True)
     if manuscript:
-        row(table, ["Crop to the operative interval. Allow at most 5% missing or nonfinite samples. Raw EEG amplitudes "
+        crop_note = "Map local .vital packets to the operative grid." if native else "Crop to the operative interval."
+        row(table, [f"{crop_note} Allow at most 5% missing or nonfinite samples. Raw EEG amplitudes "
                     "outside ±100 µV also count toward this limit. Interpolate before zero-phase Butterworth filtering "
                     "(design N = 4). Resampling uses polyphase antialiasing. BIS SQI is descriptive."],
             merge=((0, 3),), compact=True)
     else:
-        row(table, ["Crop to the operation. For the original four waveforms, reject segments with more than 5% "
+        crop_note = "Map local .vital packets to the operative grid." if native else "Crop to the operation."
+        row(table, [f"{crop_note} For the original four waveforms, reject segments with more than 5% "
                     "nonfinite samples and interpolate qualifying gaps before zero-phase Butterworth filtering "
                     "(design N = 4) and polyphase antialiasing resampling."],
             merge=((0, 3),), compact=True)

@@ -13,7 +13,7 @@ import pandas as pd
 
 from data_preparation.artifact_metadata import file_sha256
 from data_preparation.cohort_scopes import SCOPE_OUTCOMES, select_cohort, selected_case_hash
-from data_preparation.eeg import AMPLITUDE_PROTOCOL, PROTOCOL
+from data_preparation.eeg import AMPLITUDE_PROTOCOL, NATIVE_RATE, PROTOCOL
 from data_preparation.eeg_study import TRACK_CATALOG_NAME, _counts, write_json
 from data_preparation.waveform_protocol import HARMONIZED_SAMPLING, LEGACY_SAMPLING
 from model_creation.split_plan import eeg_input_fingerprints, merged_branch_path
@@ -26,7 +26,9 @@ ORIGINAL_FAILURES = [f"{mode}_{channel}_failure" for mode in ("full", "windowed"
 )]
 AMPLITUDE_MASKS = ("source_missing", "source_nonfinite", "raw_amplitude_high")
 EXTRACTION_SOURCES = ("cohort_roster_sha256", "track_catalog_sha256", "waveform_release_sha256",
-                      "recording_identity_sha256")
+                      "recording_identity_sha256", "source_policy", "source_hashes",
+                      "pycatch22_version", "catch24_options", "vitaldb_version", "scipy_version",
+                      "signal_specs", "full_target_sr")
 IDENTITY_COLUMNS = ("caseid", "subjectid", "eligible_any_aki", "aki_label", "eligible_icu_admission", "y_icu_admit")
 
 
@@ -42,6 +44,9 @@ def _audits(processed: Path) -> tuple[pd.DataFrame, dict, str]:
 def _source_identity(processed: Path, protocol: str) -> tuple[dict, str, str]:
     path = processed / "eeg_extraction_checkpoints/fingerprint.json"
     fingerprint = json.loads(path.read_text())
+    if any(fingerprint[mode].get("original_four_source") != "physionet-vitaldb-1.0.0-native"
+           for mode in ("full", "windowed")):
+        raise ValueError(f"The EEG source must be an all-native VitalDB extraction: {path}")
     sources = {key: fingerprint["full"][key] for key in EXTRACTION_SOURCES}
     sampling = fingerprint["full"].get("sampling_protocol", LEGACY_SAMPLING)
     if sampling not in (LEGACY_SAMPLING, HARMONIZED_SAMPLING):
@@ -52,6 +57,9 @@ def _source_identity(processed: Path, protocol: str) -> tuple[dict, str, str]:
                 or entry.get("sampling_protocol", LEGACY_SAMPLING) != sampling
                 or {key: entry[key] for key in EXTRACTION_SOURCES} != sources):
             raise ValueError(f"Unexpected EEG source or protocol in {path} ({mode}).")
+        if sampling == HARMONIZED_SAMPLING and (entry["full_target_sr"] is not None
+                or any(entry["eeg_protocol"][key] != NATIVE_RATE for key in ("whole_rate_hz", "window_rate_hz"))):
+            raise ValueError(f"The harmonized reference must preserve the channel target rates: {path} ({mode}).")
     if file_sha256(processed / TRACK_CATALOG_NAME) != sources["track_catalog_sha256"]:
         raise ValueError(f"EEG track catalog hash differs for {processed}.")
     return sources, file_sha256(path), sampling
@@ -120,53 +128,37 @@ def confirm_cohort(strict_root: Path, study_root: Path | None = None) -> dict:
     strict_dir = strict_root / "data/processed"
     strict, _, strict_audit_hash = _audits(strict_dir)
     sources, strict_fingerprint_hash, strict_sampling = _source_identity(strict_dir, PROTOCOL)
-    if strict_sampling != LEGACY_SAMPLING:
-        raise ValueError("The frozen strict EEG reference requires legacy waveform sampling.")
     union, checkpoint_hash = _replay(strict, strict_dir / "eeg_extraction_checkpoints")
     eeg_qc = strict.loc[union.index[union.mul(20).le(strict.loc[union.index, "expected_samples"])]]
     both = eeg_qc.loc[eeg_qc[ORIGINAL_FAILURES].isna().all(axis=1)]
     expected = {scope: select_cohort(both, scope) for scope in SCOPES}
     scopes = _describe(expected, strict)
-    counts = (len(eeg_qc), len(both), scopes["main_shared"]["operations"], scopes["main_shared"]["patients"],
-              scopes["main_shared"]["outcomes"]["any_aki"]["positive_operations"],
-              scopes["main_shared"]["outcomes"]["icu_admission"]["positive_operations"],
-              scopes["icu_waveform_sensitivity"]["operations"], scopes["icu_waveform_sensitivity"]["patients"],
-              scopes["icu_waveform_sensitivity"]["outcomes"]["icu_admission"]["positive_operations"])
-    if counts != (5088, 5010, 3153, 3048, 173, 756, 5010, 4851, 936):
-        raise ValueError(f"Archived mask replay differs from the projected cohorts: {counts}.")
     report = {
         "status": "projected", "protocol": AMPLITUDE_PROTOCOL, "strict_root": str(strict_root),
         "strict_case_audit_sha256": strict_audit_hash, "strict_fingerprint_sha256": strict_fingerprint_hash,
         "strict_checkpoint_inventory_sha256": checkpoint_hash, "source_fingerprints": sources,
         "eeg_qc_operations": len(eeg_qc), "both_branches_operations": len(both), "scopes": scopes,
     }
+    if strict_sampling == HARMONIZED_SAMPLING:
+        report["sampling_protocol"] = strict_sampling
     if study_root is None:
         return report
 
     target = study_root / "data/processed"
     observed, attrition, audit_hash = _audits(target)
     actual_sources, fingerprint_hash, sampling = _source_identity(target, AMPLITUDE_PROTOCOL)
-    if actual_sources != sources or not observed[list(IDENTITY_COLUMNS)].equals(strict[list(IDENTITY_COLUMNS)]):
-        raise ValueError("Amplitude extraction source, outcome, or operation/patient identities differ from the frozen study.")
+    if (sampling != strict_sampling or actual_sources != sources
+            or not observed[list(IDENTITY_COLUMNS)].equals(strict[list(IDENTITY_COLUMNS)])):
+        raise ValueError("Amplitude sampling, source, outcome, or operation/patient identities differ from the native reference.")
     candidates = observed["eeg_extraction_candidate"].eq(True)
     recorded_union = observed.loc[union.index, "mask_counts_unusable_union"]
-    unchanged = ["eeg_extraction_candidate", "selected_source", "expected_samples"]
-    if sampling == LEGACY_SAMPLING:
-        unchanged.extend(ORIGINAL_FAILURES)
+    unchanged = ["eeg_extraction_candidate", "selected_source", "expected_samples", *ORIGINAL_FAILURES]
     if not observed[unchanged].equals(strict[unchanged]):
         raise ValueError("The EEG candidate roster, raw source, operative grid, or original waveform eligibility changed.")
     differs = recorded_union.ne(union)
     if differs.any():
         raise ValueError(f"Amplitude unusable sample counts differ from replay in {differs.sum():,} operations. "
                          f"First cases: {differs.index[differs].tolist()[:12]}.")
-
-    if sampling == HARMONIZED_SAMPLING:
-        # Keep EEG eligibility independent of the new original-waveform feature results.
-        original_valid = observed.loc[eeg_qc.index, ORIGINAL_FAILURES].isna().all(axis=1)
-        both = eeg_qc.loc[original_valid]
-        expected = {scope: select_cohort(both, scope) for scope in SCOPES}
-        scopes = _describe(expected, strict)
-        report.update(sampling_protocol=sampling, both_branches_operations=len(both), scopes=scopes)
 
     stages = {"eeg_qc": (eeg_qc, observed.loc[candidates & observed["status"].eq("passed")]),
               "eeg_features": (eeg_qc, observed.loc[candidates & observed["branch_status_full"].eq("success")

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from data_preparation import eeg
+from data_preparation.vitaldb_native import VitalDBSourceError
 
 
 ORIGIN = 4_102_444_800.0
@@ -27,22 +28,25 @@ def _sqi(times, values):
     )
 
 
-def _recording(monkeypatch, tmp_path, tracks, *, unreadable_primary=False, unreadable_sqi=False):
-    path = eeg.raw_recording_path(tmp_path, 1)
-    path.parent.mkdir()
-    path.touch()
+def _recording(monkeypatch, tmp_path, tracks, *, unreadable=False):
+    inventory = object()
     calls = []
 
-    def read(source, *, track_names):
-        assert source == str(path)
-        calls.append(tuple(track_names))
-        if unreadable_primary and eeg.EEG_WAVEFORM in track_names:
-            raise OSError("primary packet decoding failed")
-        if unreadable_sqi and eeg.SQI_TRACK in track_names:
-            raise OSError("SQI packet decoding failed")
-        return SimpleNamespace(dtstart=ORIGIN, trks={name: tracks[name] for name in track_names if name in tracks})
+    def read(selected_inventory, caseid, names, _start, _stop):
+        assert selected_inventory is inventory
+        assert caseid == 1
+        calls.append(tuple(names))
+        if unreadable:
+            raise VitalDBSourceError("native packet decoding failed")
+        recording = SimpleNamespace(trks={name: tracks[name] for name in names if name in tracks})
+        return recording, ORIGIN
 
-    monkeypatch.setattr(eeg.vitaldb, "VitalFile", read)
+    def load_inventory(path):
+        assert path == tmp_path
+        return inventory
+
+    monkeypatch.setattr(eeg, "load_inventory", load_inventory)
+    monkeypatch.setattr(eeg, "open_case", read)
     return calls
 
 
@@ -51,12 +55,12 @@ def _signal(seconds=15):
     return 30 * np.sin(2 * np.pi * 12 * times)
 
 
-@pytest.mark.parametrize("preferred", ["absent", "empty", "unreadable"])
+@pytest.mark.parametrize("preferred", ["absent", "empty"])
 def test_fallback_selects_one_recording_for_both_branches(monkeypatch, tmp_path, preferred):
     tracks = {eeg.EEG_FALLBACK: _waveform(_signal()), eeg.SQI_TRACK: _sqi(range(15), [90] * 15)}
     if preferred == "empty":
         tracks[eeg.EEG_WAVEFORM] = _waveform([])
-    calls = _recording(monkeypatch, tmp_path, tracks, unreadable_primary=preferred == "unreadable")
+    calls = _recording(monkeypatch, tmp_path, tracks)
     result, _, qc = eeg.extract_eeg_case(1, 0., 15., tmp_path)
     assert qc["selected_source"] == eeg.EEG_FALLBACK
     assert qc["fallback_reason"] == preferred
@@ -64,8 +68,15 @@ def test_fallback_selects_one_recording_for_both_branches(monkeypatch, tmp_path,
     assert result["full"]["waveform"] == result["windowed"]["waveform"] == eeg.EEG_WAVEFORM
     assert len(result["full"]) == 24 + 2
     assert len(result["windowed"]) == 96 + 2
-    assert len(calls) == (3 if preferred == "unreadable" else 1)
+    assert calls == [eeg.EEG_TRACKS]
     json.dumps(qc, allow_nan=False)
+
+
+def test_corrupt_recording_does_not_trigger_track_fallback(monkeypatch, tmp_path):
+    calls = _recording(monkeypatch, tmp_path, {eeg.EEG_FALLBACK: _waveform(_signal())}, unreadable=True)
+    with pytest.raises(VitalDBSourceError, match="native packet decoding failed"):
+        eeg.extract_eeg_case(1, 0, 15, tmp_path)
+    assert calls == [eeg.EEG_TRACKS]
 
 
 def test_nonempty_preferred_remains_selected_when_qc_fails(monkeypatch, tmp_path):
@@ -84,7 +95,8 @@ def test_nonempty_preferred_remains_selected_when_qc_fails(monkeypatch, tmp_path
 
 
 def test_absence_and_missing_recording_are_distinct(monkeypatch, tmp_path):
-    with pytest.raises(FileNotFoundError):
+    monkeypatch.setattr(eeg, "load_inventory", lambda *_: SimpleNamespace(cases={}))
+    with pytest.raises(VitalDBSourceError, match="Case 2 is absent.*inventory"):
         eeg.load_clean_eeg(2, 0, 15, tmp_path)
     _recording(monkeypatch, tmp_path, {})
     result, _, qc = eeg.extract_eeg_case(1, 0, 15, tmp_path)
@@ -238,12 +250,15 @@ def test_amplitude_protocol_retains_raw_limit_and_only_audits_low_sqi(monkeypatc
         assert loaded.qc["interpolated_samples"] == 96
 
 
-@pytest.mark.parametrize("unreadable", [False, True])
-def test_amplitude_protocol_allows_unavailable_sqi(monkeypatch, tmp_path, unreadable):
+@pytest.mark.parametrize("present", [False, True])
+def test_amplitude_protocol_allows_unavailable_sqi(monkeypatch, tmp_path, present):
     monkeypatch.setenv("AKI_EEG_QC_PROTOCOL", eeg.AMPLITUDE_PROTOCOL)
-    _recording(monkeypatch, tmp_path, {eeg.EEG_WAVEFORM: _waveform(_signal())}, unreadable_sqi=unreadable)
+    tracks = {eeg.EEG_WAVEFORM: _waveform(_signal())}
+    if present:
+        tracks[eeg.SQI_TRACK] = _sqi([], [])
+    _recording(monkeypatch, tmp_path, tracks)
     _, _, qc = eeg.extract_eeg_case(1, 0, 15, tmp_path)
-    assert qc["sqi_status"] == ("unreadable" if unreadable else "absent")
+    assert qc["sqi_status"] == ("empty" if present else "absent")
     assert qc["mask_counts"]["sqi_unknown"] == qc["expected_samples"]
     assert qc["interpolated_samples"] == 0
     assert qc["branch_status"] == {"full": "success", "windowed": "success"}
@@ -348,7 +363,7 @@ def test_filter_and_window_lengths_have_independent_lower_bounds(monkeypatch, tm
 def test_window_guard_excludes_degenerate_windows_without_excluding_descriptor_nans(monkeypatch):
     signal = np.r_[np.zeros(1280), _signal(5)]
     loaded = eeg.EEGCleanResult(signal, signal, signal, signal, signal, {}, {"status": "passed"})
-    monkeypatch.setattr(eeg, "load_clean_eeg", lambda *args: loaded)
+    monkeypatch.setattr(eeg, "load_clean_eeg", lambda *args, **kwargs: loaded)
     records, _, qc = eeg.extract_eeg_case(1, 0, 15, "unused")
     assert qc["total_windows"] == 2
     assert qc["retained_windows"] == qc["failed_windows"] == 1

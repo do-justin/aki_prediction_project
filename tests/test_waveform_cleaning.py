@@ -1,5 +1,7 @@
 """Synthetic numerical validity checks; never load research waveforms."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import pandas as pd
@@ -12,7 +14,6 @@ from data_preparation import waveform_processing as signals
 def synthetic_extraction(monkeypatch):
     spec = {"native_sr": 100, "target_sr": 100, "filter_type": "lowpass",
             "filter_order": 4, "filter_band": 10}
-    monkeypatch.setitem(extraction.WAVEFORM_SPECS, "synthetic", spec)
     monkeypatch.setattr(extraction, "GENERATE_FULL_FEATURES", True)
     monkeypatch.setattr(extraction, "GENERATE_WINDOWED_FEATURES", False)
     monkeypatch.setattr(extraction, "extract_catch24",
@@ -20,9 +21,14 @@ def synthetic_extraction(monkeypatch):
     return spec
 
 
-def _supply_wave(monkeypatch, wave):
-    monkeypatch.setattr(extraction, "load_and_validate_case",
-                        lambda *args: (wave.copy(), "synthetic", None))
+def _native_recording(tracks, rate, origin=1000.0):
+    return SimpleNamespace(trks={
+        name: SimpleNamespace(
+            type=1, srate=rate, fmt=1, unit="",
+            recs=[{"dt": origin, "val": np.asarray(wave)}],
+        )
+        for name, wave in tracks.items()
+    })
 
 
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
@@ -30,10 +36,9 @@ def _supply_wave(monkeypatch, wave):
 def test_all_nonfinite_samples_share_exact_five_percent_rule(monkeypatch, synthetic_extraction, invalid, count, accepted):
     wave = np.sin(np.arange(1000) / 10)
     wave[:count] = invalid
-    _supply_wave(monkeypatch, wave)
     seen = []
     monkeypatch.setattr(extraction, "process_signal", lambda values, *args: (seen.append(values) or values, None))
-    result, _ = extraction._process_case((1, 0, 10, "synthetic"))
+    result, _ = extraction._process_segment(1, "synthetic", wave, synthetic_extraction)
     if accepted:
         assert "error" not in result and "error" not in result["full"]
         assert np.isfinite(seen[0]).all()
@@ -44,9 +49,8 @@ def test_all_nonfinite_samples_share_exact_five_percent_rule(monkeypatch, synthe
         assert not seen
 
 
-def test_empty_operation_slice_is_rejected_before_interpolation(monkeypatch, synthetic_extraction):
-    _supply_wave(monkeypatch, np.arange(1000, dtype=float))
-    result, _ = extraction._process_case((1, 10, 10, "synthetic"))
+def test_empty_operation_grid_is_rejected_before_interpolation(synthetic_extraction):
+    result, _ = extraction._process_segment(1, "synthetic", np.array([]), synthetic_extraction)
     assert result["error"]["error"] == "invalid_signal_empty"
 
 
@@ -72,24 +76,24 @@ def test_resampling_failure_to_produce_finite_values_is_visible(monkeypatch, syn
 
 @pytest.mark.parametrize("values", [np.array([]), np.array([np.inf])])
 def test_full_feature_resampling_is_also_validated(monkeypatch, synthetic_extraction, values):
-    _supply_wave(monkeypatch, np.sin(np.arange(1000) / 10))
+    wave = np.sin(np.arange(1000) / 10)
     monkeypatch.setattr(extraction, "harmonize_sr", lambda *args: values)
-    result, _ = extraction._process_case((1, 0, 10, "synthetic"))
+    result, _ = extraction._process_segment(1, "synthetic", wave, synthetic_extraction)
     assert result["full"]["error"] == "invalid_full_resampled_signal_empty_or_nonfinite"
 
 
 def test_full_descriptors_canonicalize_nonfinite_values_without_dropping_channel(monkeypatch, synthetic_extraction):
-    _supply_wave(monkeypatch, np.sin(np.arange(1000) / 10))
+    wave = np.sin(np.arange(1000) / 10)
     monkeypatch.setattr(extraction, "extract_catch24", lambda *args:
                         {"names": ["finite", "nan", "positive_inf", "negative_inf"],
                          "values": [2., np.nan, np.inf, -np.inf]})
-    result, _ = extraction._process_case((1, 0, 10, "synthetic"))
+    result, _ = extraction._process_segment(1, "synthetic", wave, synthetic_extraction)
     assert result["full"]["finite"] == 2
     assert all(np.isnan(result["full"][name]) for name in ("nan", "positive_inf", "negative_inf"))
 
 
 def test_window_aggregation_uses_float64_and_preserves_undefined_propagation(monkeypatch, synthetic_extraction):
-    _supply_wave(monkeypatch, np.sin(np.arange(1500) / 10))
+    wave = np.sin(np.arange(1500) / 10)
     monkeypatch.setattr(extraction, "GENERATE_FULL_FEATURES", False)
     monkeypatch.setattr(extraction, "GENERATE_WINDOWED_FEATURES", True)
     monkeypatch.setattr(extraction, "WIN_SEC", 10)
@@ -97,7 +101,7 @@ def test_window_aggregation_uses_float64_and_preserves_undefined_propagation(mon
     features = iter(([1., np.inf, 1e30], [3., 5., 2e30]))
     monkeypatch.setattr(extraction, "extract_catch24", lambda *args:
                         {"names": ["finite", "undefined", "large"], "values": next(features)})
-    result, _ = extraction._process_case((1, 0, 15, "synthetic"))
+    result, _ = extraction._process_segment(1, "synthetic", wave, synthetic_extraction)
     row = result["windowed"]
     assert row["finite_mean"] == 2
     assert row["finite_std"] == pytest.approx(np.sqrt(2))
@@ -107,13 +111,13 @@ def test_window_aggregation_uses_float64_and_preserves_undefined_propagation(mon
 
 
 def test_one_valid_window_keeps_sample_sd_missing(monkeypatch, synthetic_extraction):
-    _supply_wave(monkeypatch, np.sin(np.arange(1000) / 10))
+    wave = np.sin(np.arange(1000) / 10)
     monkeypatch.setattr(extraction, "GENERATE_FULL_FEATURES", False)
     monkeypatch.setattr(extraction, "GENERATE_WINDOWED_FEATURES", True)
     monkeypatch.setattr(extraction, "WIN_SEC", 10)
     monkeypatch.setattr(extraction, "SLIDE_SEC", 5)
     with pytest.warns(RuntimeWarning, match="Degrees of freedom"):
-        result, _ = extraction._process_case((1, 0, 10, "synthetic"))
+        result, _ = extraction._process_segment(1, "synthetic", wave, synthetic_extraction)
     assert np.isnan(result["windowed"]["feature_std"])
     assert np.isfinite(result["windowed"]["feature_mean"])
 
@@ -205,8 +209,8 @@ def test_actual_filter_resampling_and_catch24_paths_stay_operation_local(monkeyp
         sample_counts.append(len(values))
         return original_catch24(values)
     monkeypatch.setattr(extraction, "extract_catch24", track_samples)
-    monkeypatch.setattr(extraction, "load_and_validate_case", lambda *args: (wave.copy(), channel, None))
-    original, _ = extraction._process_case((1, 1, 31, channel))
+    recording = _native_recording({channel: wave}, source_sr)
+    original, _, _ = extraction._native_comparator(recording, 1000.0, 1, 1, 31, channel)
     assert sample_counts[0] == 30 * 10  # full-operation features retain 10 Hz
     assert sample_counts[1:] == [int(10 * spec["target_sr"])] * 5
     for branch, expected_features in [("full", 24), ("windowed", 96)]:
@@ -219,7 +223,7 @@ def test_actual_filter_resampling_and_catch24_paths_stay_operation_local(monkeyp
     # Outside-operation values must not affect filtering, padding, or features.
     wave[:int(source_sr)] = 1e6
     wave[int(31 * source_sr):] = -1e6
-    changed, _ = extraction._process_case((1, 1, 31, channel))
+    changed, _, _ = extraction._native_comparator(recording, 1000.0, 1, 1, 31, channel)
     for branch in ("full", "windowed"):
         for feature, value in original[branch].items():
             if feature not in {"caseid", "waveform"}:
@@ -229,9 +233,12 @@ def test_actual_filter_resampling_and_catch24_paths_stay_operation_local(monkeyp
 def test_extraction_fingerprint_records_resampling_and_rejects_changed_policy(tmp_path):
     from data_preparation.artifact_metadata import ArtifactCompatibilityError
     cohort = pd.DataFrame({"caseid": [1], "opstart": [0], "opend": [30]})
-    fingerprint = extraction.build_extraction_fingerprint(cohort, "full")
+    source_hashes = {"vitaldb_inventory_sha256": "inventory", "vitaldb_waveform_release_sha256": "release"}
+    fingerprint = extraction.build_extraction_fingerprint(cohort, "full", source_hashes=source_hashes)
     assert fingerprint["scipy_version"]
-    assert fingerprint["extraction_protocol_version"] == 3
+    assert fingerprint["extraction_protocol_version"] == extraction.EXTRACTION_PROTOCOL_VERSION
+    assert fingerprint["source_hashes"] == source_hashes
+    assert fingerprint["source_policy"]["waveform_source"] == "physionet-vitaldb-1.0.0-native"
     assert fingerprint["full_target_sr"] == 10
     assert fingerprint["resampling_policy"]["window"] == ["kaiser", 5.0]
     output, errors = tmp_path / "features.csv", tmp_path / "errors.csv"
@@ -240,13 +247,63 @@ def test_extraction_fingerprint_records_resampling_and_rejects_changed_policy(tm
             "features": [{"caseid": 1, "waveform": "Primus/CO2", "feature": 1.}], "errors": []}
     extraction._save_mode_checkpoint(conf, fingerprint)
     assert extraction.load_processed_pairs(output, errors, fingerprint) == {(1, "Primus/CO2")}
-    for previous_protocol in (1, 2):
+    for previous_protocol in (1, 2, 3):
         with pytest.raises(ArtifactCompatibilityError, match="fingerprint mismatch"):
             extraction.load_processed_pairs(output, errors,
                 {**fingerprint, "extraction_protocol_version": previous_protocol})
     with pytest.raises(ArtifactCompatibilityError, match="fingerprint mismatch"):
         extraction.load_processed_pairs(output, errors,
             {**fingerprint, "resampling_policy": {**fingerprint["resampling_policy"], "padtype": "constant"}})
+
+
+@pytest.mark.parametrize("primary", ["present", "absent", "empty"])
+@pytest.mark.parametrize("rate", [100, 500])
+def test_native_comparator_uses_stored_rate_and_substitutes_only_absent_or_empty_tracks(monkeypatch, primary, rate):
+    wave = np.sin(2 * np.pi * np.arange(10 * rate) / rate)
+    tracks = {"SNUADC/ECG_V5": wave}
+    if primary != "absent":
+        tracks["SNUADC/ECG_II"] = wave if primary == "present" else np.array([])
+    recording = _native_recording(tracks, rate)
+
+    monkeypatch.setattr(extraction, "GENERATE_FULL_FEATURES", True)
+    monkeypatch.setattr(extraction, "GENERATE_WINDOWED_FEATURES", False)
+    result, _, audit = extraction._native_comparator(recording, 1000.0, 123, 0, 10, "SNUADC/ECG_II")
+    assert audit["source_track"] == ("SNUADC/ECG_II" if primary == "present" else "SNUADC/ECG_V5")
+    assert audit["native_rate_hz"] == rate
+    assert audit["missing_samples"] == 0
+    assert result["full"]["waveform"] == "SNUADC/ECG_II"
+    assert len(result["full"]) == 26  # Actual filter, resampling and Catch24.
+
+
+def test_primary_waveform_quality_failure_does_not_trigger_substitution():
+    recording = _native_recording({
+        "SNUADC/ECG_II": np.full(5000, np.nan),
+        "SNUADC/ECG_V5": np.sin(2 * np.pi * np.arange(5000) / 500),
+    }, 500)
+    result, _, audit = extraction._native_comparator(recording, 1000.0, 123, 0, 10, "SNUADC/ECG_II")
+    assert result["error"]["error"] == "invalid_signal_gt_5_pct_nonfinite"
+    assert audit["source_track"] == "SNUADC/ECG_II"
+
+
+
+def test_unexpected_filter_failure_is_not_a_resumable_qc_rejection(monkeypatch, synthetic_extraction):
+    monkeypatch.setattr(extraction, "process_signal", lambda *args: (None, "filtering_error: backend failed"))
+    with pytest.raises(RuntimeError, match="case 1.*backend failed"):
+        extraction._process_segment(1, "synthetic", np.ones(1000), synthetic_extraction)
+
+
+def test_ecg_provenance_is_restored_after_an_interrupted_checkpoint():
+    from types import SimpleNamespace
+
+    primary, fallback = "SNUADC/ECG_II", "SNUADC/ECG_V5"
+    inventory = SimpleNamespace(cases={
+        1: {"tracks": {primary: {"nonempty": False}, fallback: {"nonempty": True}}},
+        2: {"tracks": {primary: {"nonempty": True}, fallback: {"nonempty": True}}},
+    })
+    completed = {(1, primary), (2, primary), (99, "Primus/CO2")}
+    assert extraction._restore_ecg_leads(inventory, completed, {"2": primary}) == {"1": fallback, "2": primary}
+    with pytest.raises(extraction.ArtifactCompatibilityError, match="ECG lead ledger"):
+        extraction._restore_ecg_leads(inventory, completed, {"1": primary})
 
 
 @pytest.mark.parametrize("channel,rate", [
@@ -258,7 +315,6 @@ def test_harmonized_full_and_windowed_share_filtered_samples(monkeypatch, channe
     duration = 20
     time = np.arange(int(duration * spec["native_sr"])) / spec["native_sr"]
     signal = np.sin(2 * np.pi * 3 * time)
-    monkeypatch.setattr(extraction, "load_and_validate_case", lambda *args: (signal, channel, None))
     monkeypatch.setattr(extraction, "GENERATE_FULL_FEATURES", True)
     monkeypatch.setattr(extraction, "GENERATE_WINDOWED_FEATURES", True)
     samples = []
@@ -269,7 +325,7 @@ def test_harmonized_full_and_windowed_share_filtered_samples(monkeypatch, channe
 
     monkeypatch.setattr(extraction, "extract_catch24", record_samples)
     monkeypatch.setenv("AKI_WAVEFORM_SAMPLING", "harmonized-v1")
-    result, _ = extraction._process_case((1, 0, duration, channel))
+    result, _ = extraction._process_segment(1, channel, signal, spec)
     assert all("error" not in result[mode] for mode in ("full", "windowed"))
     assert len(samples[0]) == int(duration * rate)
     assert len(samples[1]) == int(extraction.WIN_SEC * rate)
@@ -282,47 +338,6 @@ def test_harmonized_full_and_windowed_share_filtered_samples(monkeypatch, channe
 
     samples.clear()
     monkeypatch.delenv("AKI_WAVEFORM_SAMPLING")
-    extraction._process_case((1, 0, duration, channel))
+    extraction._process_segment(1, channel, signal, spec)
     assert len(samples[0]) == duration * 10
     assert len(samples[1]) == int(extraction.WIN_SEC * rate)
-
-
-@pytest.mark.parametrize("primary", ["present", "raises", "none", "empty"])
-def test_actual_loader_prefers_primary_and_substitutes_only_loading_failures(monkeypatch, primary):
-    calls = []
-    wave = np.sin(2 * np.pi * np.arange(5000) / 500)
-
-    def load_case(caseid, track, interval):
-        calls.append((caseid, track, interval))
-        if track == "SNUADC/ECG_II":
-            if primary == "raises":
-                raise OSError("synthetic network failure")
-            if primary == "none":
-                return None
-            if primary == "empty":
-                return np.array([])
-        return wave.copy()
-
-    monkeypatch.setattr(signals.vitaldb, "load_case", load_case)
-    monkeypatch.setattr(extraction, "GENERATE_FULL_FEATURES", True)
-    monkeypatch.setattr(extraction, "GENERATE_WINDOWED_FEATURES", False)
-    result, _ = extraction._process_case((123, 0, 10, "SNUADC/ECG_II"))
-    expected = ["SNUADC/ECG_II"] + ([] if primary == "present" else ["SNUADC/ECG_V5"])
-    assert calls == [(123, track, 1 / 500) for track in expected]
-    assert "error" not in result and "error" not in result["full"]
-    assert len(result["full"]) == 26  # Actual filter, resampling and Catch24.
-
-
-def test_primary_waveform_quality_failure_does_not_trigger_substitution(monkeypatch):
-    calls = []
-
-    def load_case(caseid, track, interval):
-        calls.append(track)
-        if track == "SNUADC/ECG_II":
-            return np.full(5000, np.nan)
-        return np.sin(2 * np.pi * np.arange(5000) / 500)
-
-    monkeypatch.setattr(signals.vitaldb, "load_case", load_case)
-    result, _ = extraction._process_case((123, 0, 10, "SNUADC/ECG_II"))
-    assert result["error"]["error"] == "invalid_signal_gt_5_pct_nonfinite"
-    assert calls == ["SNUADC/ECG_II"]

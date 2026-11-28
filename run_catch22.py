@@ -435,6 +435,7 @@ def _run_eeg_experiments(args: argparse.Namespace) -> int:
         from data_preparation.artifact_metadata import file_sha256
         from data_preparation.eeg import protocol_fingerprint
         from data_preparation.eeg_study import TRACK_CATALOG_NAME
+        from data_preparation.vitaldb_native import inventory_path
         from data_preparation.waveform_protocol import LEGACY_SAMPLING, waveform_sampling
         pilot = root / "pilot" / "protocol_freeze.json"
         if not pilot.is_file():
@@ -447,6 +448,9 @@ def _run_eeg_experiments(args: argparse.Namespace) -> int:
         if not track_catalog.is_file() or ("track_catalog_sha256" in freeze
                                           and file_sha256(track_catalog) != freeze["track_catalog_sha256"]):
             raise ValueError("The EEG pilot track catalog is missing or changed.")
+        inventory = inventory_path(Path(os.environ["RAW_DIR"]))
+        if not inventory.is_file() or file_sha256(inventory) != freeze.get("inventory_sha256"):
+            raise ValueError("The EEG pilot must match the verified local VitalDB inventory.")
         os.environ["AKI_EEG_TRACK_CATALOG"] = str(track_catalog)
         if not args.preflight_only:
             require_amplitude_cohort_confirmation(root)

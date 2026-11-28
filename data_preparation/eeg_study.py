@@ -3,11 +3,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import shutil
 
 import numpy as np
 import pandas as pd
-import requests
 
 from data_preparation.artifact_metadata import file_sha256
 from data_preparation.cohort_scopes import SCOPE_OUTCOMES, select_cohort
@@ -37,9 +35,8 @@ def eeg_scope_identities(*, sampling: str | None = None, amplitude: bool | None 
     sampling = waveform_sampling() if sampling is None else sampling
     amplitude = qc_protocol() == AMPLITUDE_PROTOCOL if amplitude is None else amplitude
     if sampling == HARMONIZED_SAMPLING:
-        if not amplitude:
-            raise ValueError("Harmonized EEG sampling requires amplitude-only EEG quality screening.")
-        return {scope: f"eeg_{scope}_amplitude_harmonized_v1" for scope in EEG_SCOPE_IDENTITIES}
+        suffix = "amplitude_harmonized_v1" if amplitude else "harmonized_v1"
+        return {scope: f"eeg_{scope}_{suffix}" for scope in EEG_SCOPE_IDENTITIES}
     if amplitude:
         return {scope: f"eeg_{scope}_amplitude_v1" for scope in EEG_SCOPE_IDENTITIES}
     return EEG_SCOPE_IDENTITIES
@@ -57,44 +54,30 @@ def write_csv(path: Path, frame: pd.DataFrame) -> None:
     temporary.replace(path)
 
 
-def track_catalog(processed: Path, *, create: bool = False) -> pd.DataFrame:
-    """Freeze the VitalDB track-to-case map used by both source selection and W4 loading."""
+def track_catalog(processed: Path, *, inventory, create: bool = False) -> pd.DataFrame:
+    """Project the verified native inventory into the EEG track audit table."""
+    from data_preparation.inputs import MANDATORY_WAVEFORMS, WAVEFORM_SUBSTITUTIONS
+
     path = processed / TRACK_CATALOG_NAME
+    names = sorted({*MANDATORY_WAVEFORMS, EEG_WAVEFORM, EEG_FALLBACK, EEG_SQI,
+                    *(name for group in WAVEFORM_SUBSTITUTIONS.values() for name in group)})
+    catalog = pd.DataFrame([(caseid, name) for name in names
+                            for caseid in sorted(inventory.available_cases(name))],
+                           columns=["caseid", "tname"]).sort_values(["caseid", "tname"], ignore_index=True)
     if create:
+        frozen = os.getenv("AKI_EEG_TRACK_CATALOG")
+        if frozen and Path(frozen).read_text() != catalog.to_csv(index=False, float_format="%.17g"):
+            raise ValueError("The EEG pilot catalogue differs from the local VitalDB inventory.")
         path.parent.mkdir(parents=True, exist_ok=True)
-    frozen = os.getenv("AKI_EEG_TRACK_CATALOG") if create else None
-    if frozen:
-        frozen_path = Path(frozen)
-        _read_track_catalog(frozen_path)
-        if not path.is_file():
-            temporary = path.with_suffix(".tmp")
-            shutil.copyfile(frozen_path, temporary)
-            temporary.replace(path)
-        if file_sha256(path) != file_sha256(frozen_path):
-            raise ValueError("The definitive track catalog differs from the blinded pilot catalog.")
-    if create and not path.is_file():
-        response = requests.get("https://api.vitaldb.net/trks", timeout=(10, 90))
-        response.raise_for_status()
-        temporary = path.with_suffix(".tmp")
-        temporary.write_bytes(response.content)
-        try:
-            _read_track_catalog(temporary)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return _read_track_catalog(path)
-
-
-def _read_track_catalog(path: Path) -> pd.DataFrame:
-    catalog = pd.read_csv(path, usecols=["caseid", "tname", "tid"], dtype={"tname": str, "tid": str})
-    if catalog.empty or catalog.isna().any().any():
-        raise ValueError(f"Invalid VitalDB track catalog at {path}")
+        if path.exists() and path.read_text() != catalog.to_csv(index=False, float_format="%.17g"):
+            raise ValueError(f"Native EEG track catalogue differs from {path}. Use a fresh study root.")
+        if not path.exists():
+            write_csv(path, catalog)
     return catalog
 
 
-def available_cases(catalog: pd.DataFrame, names: tuple[str, ...], *, suffix: bool = False) -> set[int]:
-    match = catalog["tname"].str.endswith(names) if suffix else catalog["tname"].isin(names)
-    return set(catalog.loc[match, "caseid"])
+def available_cases(catalog: pd.DataFrame, names: tuple[str, ...]) -> set[int]:
+    return set(catalog.loc[catalog["tname"].isin(names), "caseid"])
 
 
 def valid_operation_times(frame: pd.DataFrame) -> pd.Series:

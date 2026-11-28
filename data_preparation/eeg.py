@@ -7,16 +7,15 @@ from dataclasses import dataclass
 from importlib.metadata import version
 import os
 from pathlib import Path
-from struct import error as StructError
 from time import perf_counter
 from typing import Any
 import zlib
 
 import numpy as np
 import scipy.signal
-import vitaldb
 
 from data_preparation.catch24 import CATCH24_OPTIONS, extract_catch24
+from data_preparation.vitaldb_native import load_inventory, map_waveform, open_case, waveform_missing_code
 
 
 EEG_WAVEFORM = "BIS/EEG1_WAV"
@@ -100,7 +99,7 @@ def protocol_fingerprint() -> dict[str, Any]:
             unusable_policy=("union_of_missing_nonfinite_and_raw_amplitude_high_over_entire_"
                              "expected_grid_max_inclusive_5_percent"),
             sqi_role="descriptive_metadata_only",
-            sqi_decode_policy="retry_waveform_without_unreadable_sqi",
+            sqi_decode_policy="verified_recording_decode",
         )
     return fingerprint
 
@@ -116,49 +115,6 @@ def _track_status(recording, name: str) -> str:
     if not any(np.size(record.get("val")) for record in track.recs):
         return "empty"
     return "present"
-
-
-def _read_recording(path: Path, names: tuple[str, ...]):
-    recording = vitaldb.VitalFile(str(path), track_names=list(names))
-    if not np.isfinite(recording.dtstart) or recording.dtstart <= 0:
-        raise OSError(f"VitalDB recording has no verified case clock: {path.name}")
-    return recording
-
-
-def _select_source(path: Path, *, sqi_descriptive_only: bool = False):
-    """Read both tracks once in the normal case, then support track-local decode recovery."""
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    decode_errors = (OSError, EOFError, StructError, KeyError, ValueError)
-    try:
-        recording = _read_recording(path, EEG_TRACKS)
-    except decode_errors:
-        track_status = {EEG_WAVEFORM: "unreadable", EEG_FALLBACK: "not_checked"}
-        read_errors = []
-        for name in (EEG_WAVEFORM, EEG_FALLBACK):
-            tracks = ((name, SQI_TRACK), (name,)) if sqi_descriptive_only else ((name, SQI_TRACK),)
-            for names in tracks:
-                try:
-                    recording = _read_recording(path, names)
-                    break
-                except decode_errors as exc:
-                    read_error = exc
-            else:
-                track_status[name] = "unreadable"
-                read_errors.append(read_error)
-                continue
-            track_status[name] = _track_status(recording, name)
-            if track_status[name] == "present":
-                if SQI_TRACK not in names:
-                    track_status[SQI_TRACK] = "unreadable"
-                return recording, name, track_status
-        if read_errors:
-            raise OSError(f"Unable to decode an EEG track from {path.name}") from read_errors[-1]
-        return recording, None, track_status
-
-    track_status = {name: _track_status(recording, name) for name in (EEG_WAVEFORM, EEG_FALLBACK)}
-    selected = next((name for name, status in track_status.items() if status == "present"), None)
-    return recording, selected, track_status
 
 
 def _scale_to_uv(track) -> tuple[float, float, float]:
@@ -178,64 +134,10 @@ def _different(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def _map_waveform(
     records: list[dict], origin: float, start: int, stop: int,
-    gain: float, offset: float, scale: float,
+    gain: float, offset: float, scale: float, *, missing_code=None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Place each native sample on its nearest slot without stretching the waveform."""
-    count = len(records)
-    packet_times = np.fromiter((rec["dt"] - origin for rec in records), dtype=float, count=count)
-    lengths = np.fromiter((np.size(rec["val"]) for rec in records), dtype=np.int64, count=count)
-    finite = np.isfinite(packet_times)
-    packet_slots = np.zeros(count, dtype=np.int64)
-    packet_slots[finite] = np.floor(packet_times[finite] * NATIVE_RATE + 0.5).astype(np.int64)
-    selected = np.flatnonzero(finite & (packet_slots < stop) & (packet_slots + lengths > start))
-    raw = np.full(stop - start, np.nan)
-    observed_times = np.full_like(raw, np.nan)
-    audit = {
-        "waveform_packets": count,
-        "operative_waveform_packets": int(selected.size),
-        "nonfinite_waveform_packet_timestamps": int(np.count_nonzero(~finite)),
-        "nonmonotone_waveform_packet_timestamps": int(np.count_nonzero(np.diff(packet_times[finite]) < 0)),
-        "observed_packet_samples": 0,
-        "waveform_collision_slots": 0,
-        "waveform_conflict_slots": 0,
-        "max_abs_packet_grid_offset_seconds": None,
-    }
-    if not selected.size:
-        return raw, observed_times, audit
-
-    selected_lengths = lengths[selected]
-    packet_offsets = np.cumsum(selected_lengths) - selected_lengths
-    within_packet = np.arange(selected_lengths.sum()) - np.repeat(packet_offsets, selected_lengths)
-    slots = np.repeat(packet_slots[selected] - start, selected_lengths) + within_packet
-    times = np.repeat(packet_times[selected], selected_lengths) + within_packet / NATIVE_RATE
-    values = np.concatenate([records[i]["val"] for i in selected]).astype(float)
-    inside = (slots >= 0) & (slots < raw.size)
-    slots, times, values = slots[inside], times[inside], values[inside]
-    with np.errstate(over="ignore", invalid="ignore"):
-        values = (values * gain + offset) * scale
-    audit["observed_packet_samples"] = int(slots.size)
-    audit["max_abs_packet_grid_offset_seconds"] = float(
-        np.max(np.abs(packet_times[selected] - packet_slots[selected] / NATIVE_RATE))
-    )
-    if np.any(slots[1:] <= slots[:-1]):
-        order = np.argsort(slots, kind="stable")
-        slots, times, values = slots[order], times[order], values[order]
-        duplicate = slots[1:] == slots[:-1]
-        differs = _different(values[1:], values[:-1]) | (times[1:] != times[:-1])
-        collided = np.unique(slots[1:][duplicate])
-        conflicts = np.unique(slots[1:][duplicate & differs])
-        audit["waveform_collision_slots"] = int(collided.size)
-        audit["waveform_conflict_slots"] = int(conflicts.size)
-        keep = np.concatenate(([True], ~duplicate)) if slots.size else np.array([], dtype=bool)
-        slots, times, values = slots[keep], times[keep], values[keep]
-    else:
-        conflicts = np.array([], dtype=np.int64)
-
-    raw[slots] = values
-    observed_times[slots] = times
-    raw[conflicts] = np.nan
-    observed_times[conflicts] = np.nan
-    return raw, observed_times, audit
+    return map_waveform(records, origin, start, stop, NATIVE_RATE, gain, offset, scale,
+                        missing_code=missing_code)
 
 
 def _align_sqi(track, origin: float, timestamps: np.ndarray) -> tuple[np.ndarray, dict]:
@@ -364,7 +266,9 @@ def _clean_signal(raw: np.ndarray, unusable: np.ndarray, qc: dict) -> tuple[np.n
     return clean, None
 
 
-def load_clean_eeg(caseid: int, opstart: float, opend: float, raw_dir: str | Path) -> EEGCleanResult:
+def load_clean_eeg(
+    caseid: int, opstart: float, opend: float, raw_dir: str | Path, *, prepared=None,
+) -> EEGCleanResult:
     """Load the chosen raw EEG and clean the single common operative signal."""
     protocol = qc_protocol()
     sqi_descriptive_only = protocol == AMPLITUDE_PROTOCOL
@@ -387,17 +291,22 @@ def load_clean_eeg(caseid: int, opstart: float, opend: float, raw_dir: str | Pat
         return EEGCleanResult(empty, empty, empty, empty, None, {}, qc)
 
     recording_path = raw_recording_path(raw_dir, caseid)
-    recording, selected, track_status = _select_source(recording_path, sqi_descriptive_only=sqi_descriptive_only)
+    if prepared is None:
+        inventory = load_inventory(Path(raw_dir))
+        prepared = open_case(inventory, caseid, EEG_TRACKS, opstart, opend)
+    recording, origin = prepared
+    track_status = {name: _track_status(recording, name) for name in (EEG_WAVEFORM, EEG_FALLBACK)}
+    selected = next((name for name, status in track_status.items() if status == "present"), None)
     qc.update(
         selected_source=selected, track_status=track_status,
         fallback_reason=None if selected == EEG_WAVEFORM else track_status[EEG_WAVEFORM],
-        source_recording=recording_path.name, case_clock_origin=float(recording.dtstart),
+        source_recording=recording_path.name, case_clock_origin=origin,
         expected_samples=stop - start, expected_duration_seconds=(stop - start) / NATIVE_RATE,
     )
     times = np.arange(start, stop) / NATIVE_RATE
     sqi_track = recording.trks.get(SQI_TRACK)
     if selected is None:
-        _, sqi_audit = _align_sqi(sqi_track, recording.dtstart, empty)
+        _, sqi_audit = _align_sqi(sqi_track, origin, empty)
         qc.update(sqi_audit, status="failed", failure_reason="no_eeg_source")
         return EEGCleanResult(times, empty, empty, empty, None, {}, qc)
 
@@ -415,12 +324,13 @@ def load_clean_eeg(caseid: int, opstart: float, opend: float, raw_dir: str | Pat
         return EEGCleanResult(times, empty, empty, empty, None, {}, qc)
     qc.update(applied_gain=gain, applied_offset=offset, physical_unit="µV", unit_scale_to_uv=scale)
 
-    raw, observed_times, timing_audit = _map_waveform(track.recs, recording.dtstart, start, stop, gain, offset, scale)
-    sqi, sqi_audit = _align_sqi(
-        sqi_track, recording.dtstart, np.where(np.isfinite(observed_times), observed_times, times)
+    raw, observed_times, timing_audit = _map_waveform(
+        track.recs, origin, start, stop, gain, offset, scale,
+        missing_code=waveform_missing_code(track),
     )
-    if track_status.get(SQI_TRACK) == "unreadable":
-        sqi_audit["sqi_status"] = "unreadable"
+    sqi, sqi_audit = _align_sqi(
+        sqi_track, origin, np.where(np.isfinite(observed_times), observed_times, times)
+    )
     masks, mask_audit = _mask_audit(raw, observed_times, sqi, include_sqi=not sqi_descriptive_only)
     qc.update(timing_audit)
     qc.update(sqi_audit)
@@ -447,10 +357,10 @@ def _encoded_masks(masks: dict[str, np.ndarray]) -> dict:
     }
 
 
-def extract_eeg_case(caseid: int, opstart: float, opend: float, raw_dir: str | Path):
+def extract_eeg_case(caseid: int, opstart: float, opend: float, raw_dir: str | Path, *, prepared=None):
     """Return both Step 02 records, timings and JSON-serializable QC for one operation."""
     start = perf_counter()
-    loaded = load_clean_eeg(caseid, opstart, opend, raw_dir)
+    loaded = load_clean_eeg(caseid, opstart, opend, raw_dir, prepared=prepared)
     timings = {"eeg_load_grid_qc": perf_counter() - start}
     identity = {"caseid": int(caseid), "waveform": EEG_WAVEFORM}
     qc = loaded.qc

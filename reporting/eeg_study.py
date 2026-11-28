@@ -118,6 +118,9 @@ def _saved_waveform_sampling(processed: Path, preflight: dict, eeg_protocol: dic
     if len(protocols) != 1 or not protocols <= {LEGACY_SAMPLING, HARMONIZED_SAMPLING}:
         raise ValueError("EEG report inputs must match a supported waveform sampling protocol")
     sampling = protocols.pop()
+    sources = {entry.get("source_policy", {}).get("waveform_source") for entry in fingerprints.values()}
+    if len(sources) != 1:
+        raise ValueError("EEG report inputs must use the same waveform source policy")
     rates = {}
     for branch, fingerprint in fingerprints.items():
         target = fingerprint["full_target_sr"]
@@ -140,7 +143,8 @@ def _saved_waveform_sampling(processed: Path, preflight: dict, eeg_protocol: dic
         raise ValueError("EEG report window step must be finite and positive")
     if int(window_slide * rates["windowed"][WAVEFORM_RATE_TRACKS[-1]]) != eeg_protocol["stride_samples"]:
         raise ValueError("EEG report window step disagrees with the saved EEG stride")
-    return {"protocol": sampling, "rates_hz": rates, "window_slide_seconds": window_slide,
+    return {"protocol": sampling, "rates_hz": rates, "waveform_source": sources.pop(),
+            "window_slide_seconds": window_slide,
             "input_provenance_sha256": preflight["input_provenance_sha256"]}
 
 

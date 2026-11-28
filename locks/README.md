@@ -1,35 +1,42 @@
 # CPU environment replay
 
-These locks record the Linux x86_64 / CPython 3.12.16 EEG upgrade environment.
-They retain the October 30, 2026 binary replay profile from commit `b75138f`
-with one wheel change to `pycatch22==1.0.2`.
-The original GPU environment is separate. Scientific equivalence checks are
-recorded in the [historical study log](../archive/docs/manuscript-reorientation-2026-11-04.md).
+These locks record the Linux x86_64 / CPython 3.12.16 offline VitalDB environment.
+The Conda builds and Catch24 wheel match the EEG 1.0.2 profile. This profile
+uses `vitaldb==1.7.2` and `wfdb==4.3.0` with the existing PyArrow version.
+The WFDB audio stack adds SoundFile, CFFI, and pycparser. The old S3 reader's
+dependencies drop from the resolved environment. CPU XGBoost, SHAP, and the
+other existing pins retain their versions.
 
 For ordinary recreation, use the [Conda setup](../README.md#environment-and-verification).
 The captured wheels below support exact binary replay.
 
 - `conda-linux-64.explicit.txt`: 27 exact Conda URLs/builds with SHA256 hashes.
-- `requirements-linux-64.lock.txt`: 66 pinned pip distributions; also constrains
+- `requirements-linux-64.lock.txt`: 64 pinned pip distributions; also constrains
   ordinary installs from the root manifests.
-- `requirements-linux-64.wheels.txt`: the same 66 pins with captured wheel hashes.
-- `installed-python-linux-64.txt`: 70 Python distribution versions, including
+- `requirements-linux-64.wheels.txt`: the same 64 pins with captured wheel hashes.
+- `installed-python-linux-64.txt`: 68 Python distribution versions, including
   Conda-owned packaging tools. This uses package metadata rather than `pip freeze`
   so Conda's build-time `file://` paths are not treated as installable inputs.
 
-The wheelhouse is stored outside Git. On the current CPU VM it is at
+The wheelhouse is stored outside Git at
+`/home/exouser/codex-handoffs/catch22-vitaldb-offline/wheelhouse` on the CPU VM.
+Retain it with these locks for exact binary replay. Conda packages must also
+remain available upstream or in the Conda cache. The pip install is offline.
+Conda creation may contact conda-forge for uncached packages.
+
+For earlier studies, use the matching Git revisions and wheelhouses. The
+EEG 1.0.2 profile at `59e4ef3` uses
 `/home/exouser/codex-handoffs/catch22-eeg-pycatch102/wheelhouse`.
-Retain it with these locks for exact binary replay. The original 0.4.5
-wheelhouse stays at `/home/exouser/codex-handoffs/catch22-cpu-2026-10-30/wheelhouse`.
-Conda packages
-must also remain available upstream or in the Conda cache. The pip install is
-offline; Conda creation may contact conda-forge for uncached packages.
+The pre-EEG 0.4.5 profile uses
+`/home/exouser/codex-handoffs/catch22-cpu-2026-10-30/wheelhouse`.
+Historical scientific checks are recorded in the
+[study log](../archive/docs/manuscript-reorientation-2026-11-04.md).
 
 From the repository root, select a new prefix and the retained wheelhouse:
 
 ```bash
-AKI_REBUILD_PREFIX="$HOME/miniforge3/envs/aki_prediction_project_eeg_pycatch102_rebuild" \
-AKI_WHEELHOUSE=/home/exouser/codex-handoffs/catch22-eeg-pycatch102/wheelhouse \
+AKI_REBUILD_PREFIX="$HOME/miniforge3/envs/aki_prediction_project_vitaldb_offline_rebuild" \
+AKI_WHEELHOUSE=/home/exouser/codex-handoffs/catch22-vitaldb-offline/wheelhouse \
   bash scripts/cpu/rebuild-from-locks.sh
 ```
 
@@ -58,7 +65,14 @@ Native checks cover the version-specific synthetic Catch24 reference
 and Plotly, CSV, Markdown, Word and PDF exports. Scientific reproduction also
 requires provenance, cohort/split/schema and saved-result comparisons.
 
-## Verification recorded October 30, 2026
+## Offline VitalDB rebuild verification
+
+An independent offline rebuild matched all 27 Conda builds, 64 wheel hashes,
+and 68 installed distribution versions. The fresh environment passed
+`pip check`, launcher help, and native checks. The synthetic Catch24 1.0.2
+fixture matched exactly.
+
+## Historical verification recorded October 30, 2026
 
 In `aki_prediction_project_rebuild_verified`, all 27 Conda builds, 66 wheel
 hashes and 70 distribution versions matched. Native checks and all 81 then-current
