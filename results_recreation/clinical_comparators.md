@@ -1,4 +1,4 @@
-# VitalDB clinical comparator protocol v3
+# VitalDB clinical comparator protocol v4
 
 This supplemental analysis benchmarks established clinical instruments against
 saved five-waveform model predictions. The whole-operation comparisons use the
@@ -9,16 +9,16 @@ the labels, scopes and nested validation.
 | Comparator | Outcomes | Discrimination and fixed operating points |
 | --- | --- | --- |
 | ASA physical status | Any AKI and ICU admission | Recorded preoperative ASA I–IV as an ordinal score. Positive at ASA ≥III for both outcomes. |
-| Numeric Surgical Apgar Score | Any AKI and ICU admission | The same operation-level score supplies `10 − SAS` for both discrimination analyses. The AKI cutoff is SAS <5. The ICU cutoff is SAS ≤7. |
-| Adapted SPARK index (9 components) | Any AKI | Raw sum of the nine observed components at operation completion. Discrimination only. |
+| Numeric Surgical Apgar Score | Any AKI and ICU admission | The same operation-level score supplies `10 − SAS` for both discrimination analyses. The AKI cutoff is SAS ≤4. The ICU cutoff is SAS ≤7. |
+| Adapted SPARK index (9 components) | Any AKI | Raw sum of the nine observed components at operation completion. Positive at ≥40 points. |
 
 SIM-AKI was retired from the manuscript registry based on its outcome-blinded
 57.0% scorable coverage and the burden and uncertainty of indication and
 procedure-extent adjudication. The [archived protocol](../archive/docs/vitaldb-clinical-comparators-sim-aki-v2.md)
 and commit `000f944` preserve its implementation, tests, and reproduction
 commands. Its frozen `vitaldb-clinical-comparators-v1` and
-`vitaldb-clinical-comparators-v2` study roots retain the prior audits. The
-current analysis uses the longstanding named renal exclusions only.
+`vitaldb-clinical-comparators-v2` study roots retain the prior audits. The v3 SPARK feasibility audit is frozen at commit `1be9025` and under
+`vitaldb-clinical-comparators-v3`.
 
 ## Adapted SPARK index
 
@@ -51,37 +51,33 @@ age unavailable for eGFR. The original study selected its latest available
 preoperative laboratory results from a three-month window. The VitalDB
 clinical-table values serve as the preoperative measures here.
 
-Preoperative dipstick albuminuria and RAAS inhibitor use are structurally
-unavailable and contribute six points each to the complete index. Conditional
-on the observed definitions and duration substitution, the hypothetical full
-score ranges from the observed sum to the observed sum plus 12. Store both
-bounds and record whether both land in the same original class (edges 20, 40,
-and 60). At the 40-point boundary, a lower bound ≥40 is definite at or above
-40, an upper bound <40 is definite below 40, and all others are indeterminate.
-These scenarios describe uncertainty from the two omitted components. The
-adapted sum has no binary operating point, clinical risk category, or
-probability mapping.
+Preoperative dipstick albuminuria and RAAS inhibitor use each contribute six
+points to the complete index. Both are unavailable in VitalDB and omitted
+from the observed sum. The raw adapted score supplies AP and AUROC. The
+published 40-point boundary between classes B and C supplies a fixed binary
+operating point. The original numerical intervals A (<20), B (20–<40),
+C (40–<60) and D (≥60) describe the observed distribution. Omitting two positive
+components can lower the score and change classification at 40. These
+numerical classes carry no estimated risk probabilities for VitalDB.
 
-### Eligibility reconstruction
+### Analysis population
 
-Apply SPARK-specific screening to the matched AKI subset. Restrict to adults
-in the original surgical departments. General surgery, gynecology, and
-urology are represented in VitalDB. Thoracic surgery is outside the source
-department categories. Require actual operative duration of at least one hour.
-Exclude named nephrectomy or kidney transplant, known baseline dialysis,
-explicit deceased-donor procurement, preoperative creatinine ≥4 mg/dL and
-eGFR <15 mL/min/1.73 m².
+Use the existing shared VitalDB AKI cohort wherever all nine components
+can be scored. Keep all departments and operation types, including
+operations shorter than one hour with valid positive elapsed duration.
+The original study used selected surgical
+departments, a one-hour minimum duration, and first operations. It also
+excluded named renal procedures and established or recent kidney dysfunction.
+The VitalDB analysis retains repeat operations and the existing 72-hour
+creatinine outcome. The source assessed postoperative creatinine for up to
+two weeks.
 
-VitalDB provides limited donor and dialysis histories. A record that passes
-the observable screen can have unascertained source criteria. The audit
-reports these separately from a missing observable eligibility field. We
-retain repeat operations and the existing 72-hour creatinine outcome. The
-original study used the first operation, excluded recent preoperative
-creatinine increases, and followed postoperative creatinine for up to two
-weeks. We lack comparable complete preoperative trajectories and use the
-existing study's baseline measurement and outcome ascertainment. These
-differences and the omitted predictors limit inference to the adapted
-instrument on the matched VitalDB subset.
+A missing or invalid required measurement leaves the score missing. The
+adult CKD-EPI calculation is outside its supported age range below 18.
+SPARK Figure 4 supplies no eGFR points below 15 mL/min/1.73 m². These values
+leave the adapted score undefined. Keep missing and undefined scores in
+the coverage denominator. Recorded department is used for coverage reporting.
+[Adult CKD-EPI equations](https://www.niddk.nih.gov/research-funding/research-programs/kidney-clinical-research-epidemiology/laboratory/glomerular-filtration-rate-equations/adults)
 
 ## Surgical Apgar and ASA
 
@@ -103,7 +99,7 @@ existing component cut points, artifact checks, and missingness policies.
 
 The native data lack adjudicated pathological bradyarrhythmias, so SAS is a
 numeric approximation. EBL is a recorded case summary with uncertain
-availability at the exact end of surgery. SAS <5 was associated with AKI in
+availability at the exact end of surgery. SAS ≤4 was associated with AKI in
 emergency abdominal or cerebral surgery, and the radical cystectomy study
 also linked low SAS and AKI. SAS ≤7 is supported by consensus guidance for
 elective major abdominal surgery. Use these as population-specific published
@@ -124,7 +120,7 @@ studies=/media/volume/catch22/data/aki_prediction_project/studies
 comparator_args=(
   --study-root "$studies/eeg-vitaldb-native-amplitude-harmonized-v1"
   --raw-dir /media/volume/catch22/projects/aki_prediction_project/data/raw
-  --output-root "$studies/vitaldb-clinical-comparators-v3"
+  --output-root "$studies/vitaldb-clinical-comparators-v4"
 )
 python -B -m results_recreation.clinical_comparators audit "${comparator_args[@]}"
 python -B -m results_recreation.clinical_comparators score "${comparator_args[@]}"
@@ -132,8 +128,8 @@ python -B -m results_recreation.clinical_comparators evaluate "${comparator_args
 ```
 
 - `audit` reads the confirmed roster and whitelisted inputs. It freezes the
-  protocol, tabular scores, and blinded availability, eligibility, score
-  distribution, ties, and class-boundary analysis in `feasibility.json`.
+  protocol and tabular scores. `feasibility.json` reports blinded input
+  availability, coverage, score distribution, and numerical classes.
   Native smoke checks use a bounded case sample.
 - `score` writes `scores.csv` and `score_manifest.json`. Its resumable
   operation-level checkpoint stores one SAS extraction for both outcomes.
@@ -146,7 +142,8 @@ python -B -m results_recreation.clinical_comparators evaluate "${comparator_args
   Every comparison uses the same operations for the clinical score and ML
   configurations. Report matched and original cohort prevalence and ML AP
   and AUROC to describe selection. Use saved ML classifications and the
-  fixed ASA and SAS cutoffs for binary performance.
+  fixed comparator cutoffs for binary performance. Include the SPARK
+  predictor mapping in the supplemental report.
 - The evaluation produces `metrics.csv`, `paired_comparisons.csv`,
   `matched_coverage.csv`, a Word supplement, manuscript text and provenance
   in `evaluation_manifest.json`. Exit status 2 identifies pending scopes.

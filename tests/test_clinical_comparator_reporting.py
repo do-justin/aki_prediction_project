@@ -1,3 +1,5 @@
+import json
+
 from docx import Document
 import pandas as pd
 
@@ -12,9 +14,9 @@ def test_report_displays_paired_discrimination_and_only_applicable_operating_poi
     fixed_metrics = dict(sensitivity=0.500, specificity=0.800, precision=0.400, f1=0.440, accuracy=0.770)
     metrics, deltas, coverage = [], [], []
     for outcome, comparator, policy in (
-        ("any_aki", "sas", "sas_lt_5"),
+        ("any_aki", "sas", "sas_le_4"),
         ("icu_admission", "sas", "sas_le_7"),
-        ("any_aki", "spark", "not_applicable"),
+        ("any_aki", "spark", "spark_ge_40"),
     ):
         panel = dict(cohort_scope="main_shared", outcome=outcome, comparator=comparator)
         coverage.append({
@@ -22,8 +24,8 @@ def test_report_displays_paired_discrimination_and_only_applicable_operating_poi
             "prevalence": 0.15, "source_prevalence": 0.20, "n_source_operations": 50, "retained_fraction": 0.80,
         })
         metrics += [
-            {**panel, **estimates, **(fixed_metrics if comparator != "spark" else {}),
-             "model_type": "clinical_score", "feature_set": comparator, "threshold_policy": policy},
+            {**panel, **estimates, **fixed_metrics, "model_type": "clinical_score",
+             "feature_set": comparator, "threshold_policy": policy},
             {**panel, **estimates, **fixed_metrics, "model_type": "lr", "feature_set": "preop_and_all_five",
              "threshold_policy": "fold_specific", "matched_minus_full_ap": 0.030, "matched_minus_full_auroc": -0.040},
         ]
@@ -40,19 +42,25 @@ def test_report_displays_paired_discrimination_and_only_applicable_operating_poi
     pd.DataFrame(metrics).to_csv(tmp_path / "metrics.csv", index=False)
     pd.DataFrame(deltas).to_csv(tmp_path / "paired_comparisons.csv", index=False)
     pd.DataFrame(coverage).to_csv(tmp_path / "matched_coverage.csv", index=False)
+    (tmp_path / "score_manifest.json").write_text(json.dumps({
+        "coverage": {"main_shared": {"spark": {"numerical_class_counts": {"A": 3, "B": 25, "C": 8, "D": 4}}}},
+    }))
 
     docx_path, manuscript_path = write_supplement(tmp_path)
     supplement = Document(docx_path)
     paragraphs = "\n".join(paragraph.text for paragraph in supplement.paragraphs)
-    assert len(supplement.tables) == 5
+    assert len(supplement.tables) == 7
     assert [table.cell(0, 2).text for table in supplement.tables] == [
-        "AP (95% CI)", "Sensitivity", "AP (95% CI)", "Sensitivity", "AP (95% CI)",
+        "AP (95% CI)", "Sensitivity", "AP (95% CI)", "Sensitivity", "AP (95% CI)", "Sensitivity", "Points",
     ]
-    assert supplement.tables[-1].cell(2, 4).text == "+0.060 (-0.020 to 0.140)"
-    assert supplement.tables[-1].cell(2, 5).text == "+0.070 (0.010 to 0.160)"
-    assert "Fixed comparator operating point SAS <5." in paragraphs
+    assert supplement.tables[4].cell(2, 4).text == "+0.060 (-0.020 to 0.140)"
+    assert supplement.tables[4].cell(2, 5).text == "+0.070 (0.010 to 0.160)"
+    assert supplement.tables[5].cell(1, 2).text == "0.500"
+    assert len(supplement.tables[-1].rows) == 12
+    assert "Fixed comparator operating point SAS ≤4." in paragraphs
     assert "Fixed comparator operating point SAS ≤7." in paragraphs
-    assert "binary metrics are N/A for the adapted SPARK index" in paragraphs
+    assert "Fixed comparator operating point SPARK ≥40." in paragraphs
+    assert "A (<20) 3 (7.5%)" in paragraphs
     assert "Matched minus original-cohort ML estimates" in paragraphs
 
     manuscript = manuscript_path.read_text()
@@ -61,5 +69,8 @@ def test_report_displays_paired_discrimination_and_only_applicable_operating_poi
     assert "AP +0.030 to +0.030 and AUROC -0.040 to -0.040" in manuscript
     assert "no scorable operations among 100 operations" in manuscript
     assert "creatinine measurements extending to two weeks" in manuscript
+    assert "| Preoperative dipstick albuminuria | Unavailable | Omitted |" in manuscript
+    assert "C (40–<60) 8 (20.0%)" in manuscript
+    assert "Published class risks apply to the original instrument" in manuscript
     assert "10.1111/aas.12965" in manuscript
     assert "SIM-AKI" not in manuscript

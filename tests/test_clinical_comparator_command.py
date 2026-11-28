@@ -103,7 +103,7 @@ def test_supplement_renders_matched_and_unavailable_panels(tmp_path):
     ]).to_csv(tmp_path / "matched_coverage.csv", index=False)
     docx, manuscript = write_supplement(tmp_path)
     document = Document(docx)
-    assert len(document.tables) == 2
+    assert len(document.tables) == 3
     assert document.tables[0].rows[2].cells[4].text == "+0.020 (-0.030 to 0.100)"
     assert "62.5% coverage" in manuscript.read_text()
     assert "no scorable operations among 8 operations" in manuscript.read_text()
@@ -115,7 +115,7 @@ def _operation(**changes):
         "age": 40, "sex": "F", "asa": 3, "opstart": 240, "opend": 7440,
         "emop": 0, "preop_dm": 0, "preop_cr": .7, "preop_hb": 12,
         "preop_alb": 3.5, "preop_na": 135, "intraop_ebl": 120,
-        "opname": "Hemicolectomy", "dx": "Colon cancer", "department": "General surgery",
+        "department": "General surgery",
         **changes,
     }
 
@@ -136,34 +136,31 @@ def test_score_registry_uses_one_sas_for_both_outcomes_and_adds_spark(monkeypatc
     }
     assert [row["comparator"] for row in rows] == ["asa", "sas", "spark"]
     spark = rows[-1]
-    assert (spark["full_score_lower"], spark["full_score_upper"], spark["positive"]) == (16, 28, None)
+    assert (spark["score"], spark["score_class"], spark["positive"]) == (16, "A", 0)
     assert [row["comparator"] for row in command._score_operation(
         inputs, _operation(in_main_shared=False)
     )] == ["asa", "sas"]
 
 
-def test_feasibility_distinguishes_complete_predictors_from_eligibility():
+def test_feasibility_distinguishes_missing_predictors_from_undefined_scores():
     operations = [
         _operation(), _operation(caseid=2), _operation(caseid=3, preop_na=None),
         _operation(caseid=4, department="Thoracic surgery"),
+        _operation(caseid=5, preop_cr=8.0),
     ]
     for operation in operations:
-        operation["spark"] = command.spark.spark_score(command._spark_inputs(operation))
+        operation["spark"] = command.spark.spark_score(operation)
     audit = command._spark_feasibility(operations)
-    assert audit["all_nine_predictors_available"] == 3
-    assert audit["scorable_fraction"] == .5
+    assert audit["all_nine_predictors_available"] == 4
+    assert audit["scorable_fraction"] == .6
     assert audit["component_missingness"]["hyponatremia"] == 1
-    assert audit["known_ineligibility_reasons"] == {"department_outside_published_scope": 1}
-    assert audit["scorable_with_unascertainable_source_criteria"] == 2
-    assert audit["operations_in_tied_scores"] == 2
-    assert audit["class_40_boundary"]["counts"] == {"definitely_below": 2}
-    assert audit["class_40_boundary"]["determinate_fraction"] == 1
+    assert audit["status"] == {"available": 3, "missing": 1, "undefined": 1}
+    assert audit["reasons"]["egfr_below_15"] == 1
+    assert audit["operations_in_tied_scores"] == 3
+    assert audit["operations_by_department_and_score_status"]["Thoracic surgery"] == {"available": 1}
+    assert audit["numerical_class_counts"] == {"A": 3, "B": 0, "C": 0, "D": 0}
+    assert audit["positive_at_or_above_40"] == 0
 
 
-def test_named_renal_exclusions_use_existing_patterns_only():
-    operation = command._spark_inputs(_operation(
-        opname="Donor nephrectomy", dx="Chronic renal failure on maintenance hemodialysis"
-    ))
-    assert operation["nephrectomy"] is True
-    assert operation["known_dialysis"] is True
-    assert command.spark.spark_score(operation)["status"] == "ineligible"
+def test_spark_command_inputs_exclude_indication_annotation_fields():
+    assert {"dx", "opname", "optype", "approach"}.isdisjoint(command.RAW_COLUMNS)

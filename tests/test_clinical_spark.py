@@ -11,26 +11,17 @@ def row():
     return {
         "age": 38, "sex": "F", "opstart": 11, "opend": 3611, "emop": 0, "preop_dm": 0,
         "preop_cr": 0.7, "preop_alb": 3.5, "preop_hb": 12, "preop_na": 135,
-        "department": "General surgery",
     }
 
 
 def test_reference_case_uses_only_observed_components(row):
     result = spark.spark_score(row)
     assert result["status"] == "available"
-    assert result["eligibility"] == "eligible"
     assert result["score"] == result["risk_score"] == 5
-    assert result["positive"] is None
+    assert result["positive"] is False
+    assert result["score_class"] == "A"
     assert result["all_components_available"] is True
     assert result["component_available"] == dict.fromkeys(spark.SPARK_SPECIFICATION["components"], True)
-    assert result["nephrectomy"] is result["known_dialysis"] is result["deceased_donor"] is None
-    assert "known_dialysis_history_unverified" in result["unascertainable_eligibility_reasons"]
-    assert "preoperative_creatinine_trajectory_unverified" in result["unascertainable_eligibility_reasons"]
-    assert result["full_score_lower"] == 5
-    assert result["full_score_upper"] == 17
-    assert result["original_class_lower"] == result["original_class_upper"] == "A"
-    assert result["full_class_determinate"] is True
-    assert result["class_40_status"] == "definitely_below"
     json.dumps(spark.SPARK_SPECIFICATION, allow_nan=False)
 
 
@@ -45,7 +36,8 @@ def test_all_terms_use_published_points_and_unrounded_duration(row):
         13, 8, 8.125, 7, 4, 22, 8, 4, 3,
     ]
     assert result["score"] == 77.125
-    assert result["full_score_upper"] == 89.125
+    assert result["score_class"] == "D"
+    assert result["positive"] is True
 
 
 @pytest.mark.parametrize(("age", "points"), [(39, 0), (40, 6), (59, 6), (60, 9), (79, 9), (80, 13)])
@@ -65,19 +57,23 @@ def test_egfr_matches_2009_ckdepi_at_age_60(row, sex, creatinine, reference):
     assert result["egfr_ml_min_1_73m2"] == pytest.approx(reference, rel=1e-12)
 
 
-@pytest.mark.parametrize(("egfr", "points", "eligibility"), [
-    (nextafter(15, -inf), None, "ineligible"), (15, 22, "eligible"),
-    (nextafter(30, -inf), 22, "eligible"), (30, 15, "eligible"),
-    (nextafter(45, -inf), 15, "eligible"), (45, 8, "eligible"),
-    (nextafter(60, -inf), 8, "eligible"), (60, 0, "eligible"),
+@pytest.mark.parametrize(("egfr", "points"), [
+    (nextafter(15, -inf), None), (15, 22),
+    (nextafter(30, -inf), 22), (30, 15),
+    (nextafter(45, -inf), 15), (45, 8),
+    (nextafter(60, -inf), 8), (60, 0),
 ])
-def test_egfr_eligibility_and_scoring_boundaries(row, monkeypatch, egfr, points, eligibility):
+def test_egfr_scoring_domain_and_boundaries(row, monkeypatch, egfr, points):
     monkeypatch.setattr(spark, "_egfr_ckdepi_2009", lambda *_: egfr)
     result = spark.spark_score(row)
     assert result["component_available"]["egfr"] is True
     assert result["egfr_points"] == points
-    assert result["eligibility"] == eligibility
-    assert (result["status"] == "ineligible") is (eligibility == "ineligible")
+    if egfr < 15:
+        assert result["reasons"] == ("egfr_below_15",)
+        assert result["status"] == "undefined"
+        assert result["score"] is result["positive"] is result["score_class"] is None
+    else:
+        assert result["status"] == "available"
 
 
 @pytest.mark.parametrize(("overrides", "name", "points"), [
@@ -94,58 +90,54 @@ def test_strict_lab_thresholds(row, overrides, name, points):
     assert spark.spark_score(row | overrides)[f"{name}_points"] == points
 
 
-@pytest.mark.parametrize(("overrides", "reason"), [
-    ({"age": 17}, "age_under_18"),
-    ({"opend": 3610}, "operation_under_one_hour"),
-    ({"preop_cr": 4}, "creatinine_at_least_4"),
-    ({"department": "Thoracic surgery"}, "department_outside_published_scope"),
-    ({"department": "Cardiac surgery"}, "department_outside_published_scope"),
-    ({"nephrectomy": True}, "nephrectomy"),
-    ({"kidney_transplant": True}, "kidney_transplant"),
-    ({"known_dialysis": True}, "known_baseline_dialysis"),
-    ({"deceased_donor": True}, "deceased_donor_procedure"),
+def test_adult_ckdepi_domain_is_distinct_from_missing_age(row):
+    result = spark.spark_score(row | {"age": 17})
+    assert result["status"] == "undefined"
+    assert result["reasons"] == ("age_below_18_for_ckdepi",)
+    assert result["component_available"]["age"] is True
+    assert result["component_available"]["egfr"] is False
+    assert result["score"] is result["positive"] is result["score_class"] is None
+
+
+def test_nonfinite_ckdepi_result_is_undefined(row, monkeypatch):
+    monkeypatch.setattr(spark, "_egfr_ckdepi_2009", lambda *_: inf)
+    result = spark.spark_score(row)
+    assert result["status"] == "undefined"
+    assert result["reasons"] == ("egfr_calculation_undefined",)
+
+
+def test_scores_available_inputs_outside_original_development_population(row):
+    result = spark.spark_score(row | {
+        "age": 18, "sex": "M", "opend": 1811, "preop_cr": 4.0,
+        "department": "Thoracic surgery", "nephrectomy": True, "kidney_transplant": True,
+        "known_dialysis": True, "deceased_donor": True,
+    })
+    assert result["status"] == "available"
+    assert result["operation_hours"] == 0.5
+    assert result["operation_duration_points"] == 2.5
+    assert result["egfr_ml_min_1_73m2"] >= 15
+
+
+@pytest.mark.parametrize(("overrides", "component"), [
+    ({"preop_alb": nan}, "hypoalbuminemia"),
+    ({"preop_hb": 0}, "anemia"),
+    ({"preop_na": -1}, "hyponatremia"),
+    ({"preop_dm": 2}, "diabetes"),
+    ({"emop": None}, "emergency"),
+    ({"sex": "unknown"}, "sex"),
+    ({"opend": inf}, "operation_duration"),
+    ({"opend": 11}, "operation_duration"),
+    ({"age": "unknown"}, "age"),
+    ({"preop_cr": 0}, "egfr"),
 ])
-def test_known_exclusions(row, overrides, reason):
-    result = spark.spark_score(row | overrides)
-    assert result["eligibility"] == result["status"] == "ineligible"
-    assert reason in result["eligibility_reasons"]
-    assert result["score"] is result["positive"] is result["full_score_lower"] is None
-
-
-@pytest.mark.parametrize("department", [" Gynecology ", "urology", "Neurosurgery", "Orthopedics",
-                                        "Obstetrics and Gynecology", "Urologic Surgery"])
-def test_source_department_encodings(row, department):
-    assert spark.spark_score(row | {"department": department})["eligibility"] == "eligible"
-
-
-@pytest.mark.parametrize(("overrides", "eligibility", "component"), [
-    ({"preop_alb": nan}, "eligible", "hypoalbuminemia"),
-    ({"preop_hb": 0}, "eligible", "anemia"),
-    ({"preop_na": -1}, "eligible", "hyponatremia"),
-    ({"preop_dm": 2}, "eligible", "diabetes"),
-    ({"emop": None}, "eligible", "emergency"),
-    ({"sex": "unknown"}, "unascertainable", "sex"),
-    ({"opend": inf}, "unascertainable", "operation_duration"),
-    ({"age": "unknown"}, "unascertainable", "age"),
-    ({"preop_cr": 0}, "unascertainable", "egfr"),
-])
-def test_missing_predictors_are_not_zero_points(row, overrides, eligibility, component):
+def test_missing_predictors_are_not_zero_points(row, overrides, component):
     result = spark.spark_score(row | overrides)
     assert result["status"] == "missing"
-    assert result["eligibility"] == eligibility
     assert result["component_available"][component] is False
     assert f"{component}_missing_or_invalid" in result["reasons"]
-    assert result["score"] is result[f"{component}_points"] is None
+    assert result["score"] is result["positive"] is result["score_class"] is None
+    assert result[f"{component}_points"] is None
     assert result["all_components_available"] is False
-
-
-def test_uncertain_department_leaves_complete_predictors_but_no_score(row):
-    result = spark.spark_score(row | {"department": None})
-    assert result["status"] == "missing"
-    assert result["eligibility"] == "unascertainable"
-    assert "department_unascertainable" in result["unascertainable_eligibility_reasons"]
-    assert result["all_components_available"] is True
-    assert result["score"] is None
 
 
 def test_censored_age_has_known_age_band_and_unknown_egfr(row):
@@ -155,29 +147,19 @@ def test_censored_age_has_known_age_band_and_unknown_egfr(row):
     assert result["component_available"]["age"] is True
     assert result["component_available"]["egfr"] is False
     assert result["egfr_ml_min_1_73m2"] is None
-    assert "adult_age_unascertainable" not in result["unascertainable_eligibility_reasons"]
-    assert result["eligibility"] == "unascertainable"
+    assert result["reasons"] == ("exact_age_unavailable_for_egfr",)
+    assert result["status"] == "missing"
     assert result["score"] is None
 
 
-@pytest.mark.parametrize(("score", "lower_class", "upper_class", "boundary"), [
-    (7.99, "A", "A", "definitely_below"),
-    (8, "A", "B", "definitely_below"),
-    (19.99, "A", "B", "definitely_below"),
-    (20, "B", "B", "definitely_below"),
-    (27.99, "B", "B", "definitely_below"),
-    (28, "B", "C", "indeterminate"),
-    (39.99, "B", "C", "indeterminate"),
-    (40, "C", "C", "definitely_above"),
-    (48, "C", "D", "definitely_above"),
-    (60, "D", "D", "definitely_above"),
+@pytest.mark.parametrize(("score", "score_class", "positive"), [
+    (19.99, "A", False), (20, "B", False),
+    (39.99, "B", False), (40, "C", True),
+    (59.99, "C", True), (60, "D", True),
 ])
-def test_score_bounds_capture_original_class_uncertainty(row, score, lower_class, upper_class, boundary):
+def test_descriptive_classes_and_prespecified_operating_point(row, score, score_class, positive):
     result = spark.spark_score(row | {"opend": 11 + score * 720})
     assert result["score"] == pytest.approx(score)
-    assert result["full_score_upper"] == pytest.approx(score + 12)
-    assert result["original_class_lower"] == lower_class
-    assert result["original_class_upper"] == upper_class
-    assert result["full_class_determinate"] is (lower_class == upper_class)
-    assert result["class_40_status"] == boundary
-    assert result["positive"] is None
+    assert result["score_class"] == score_class
+    assert result["positive"] is positive
+    assert spark.SPARK_THRESHOLD == 40

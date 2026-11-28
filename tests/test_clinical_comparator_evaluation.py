@@ -43,13 +43,14 @@ def study_inputs():
     rows = []
     values = {
         "asa": [2, 3, 2, 4, 1, 1],
-        "spark": [4, 25.5, 8, None, 12, 1],
+        "spark": [39.999, 41, 40, None, 12, 1],
         "sas": [4, 8, 5, 7, 9, None],
     }
     for comparator, raw_scores in values.items():
         for case, patient, score in zip(case_ids, patients, raw_scores, strict=True):
             risk = 10 - score if comparator == "sas" and score is not None else score
-            positive = None if score is None or comparator == "spark" else risk >= 3
+            threshold = 40 if comparator == "spark" else 3
+            positive = None if score is None else risk >= threshold
             rows.append({
                 "caseid": case, "subjectid": patient, "comparator": comparator,
                 "status": "missing" if score is None else "available",
@@ -77,17 +78,20 @@ def test_matched_metrics_patient_draws_and_fixed_thresholds(study_inputs):
     assert clinical.brier.isna().all()
     assert clinical[["full_ap", "full_auroc", "matched_minus_full_ap", "matched_minus_full_auroc"]].isna().all().all()
     spark_clinical = clinical[clinical.comparator.eq("spark")].iloc[0]
-    assert spark_clinical.threshold_policy == "not_applicable"
-    assert spark_clinical[
-        ["threshold", "sensitivity", "specificity", "precision", "f1", "accuracy", "npv", "tn", "fp", "fn", "tp"]
-    ].isna().all()
+    assert (spark_clinical.threshold, spark_clinical.threshold_policy) == (40, "spark_ge_40")
+    assert (spark_clinical.tp, spark_clinical.fp, spark_clinical.tn, spark_clinical.fn) == (1, 1, 3, 0)
+    assert spark_clinical.sensitivity == 1.0
+    assert spark_clinical.specificity == 0.75
+    assert spark_clinical.precision == 0.5
+    assert spark_clinical.f1 == pytest.approx(2 / 3)
+    assert spark_clinical.accuracy == 0.8
     assert spark_clinical.ap == 1.0
     assert spark_clinical.auroc == 1.0
     sas = clinical[clinical.comparator.eq("sas")].set_index("outcome")
     icu = sas.loc["icu_admission"]
     assert (icu.tp, icu.fp, icu.tn, icu.fn, icu.threshold, icu.threshold_policy) == (2, 1, 2, 0, 7, "sas_le_7")
     aki = sas.loc["any_aki"]
-    assert (aki.tp, aki.fp, aki.tn, aki.fn, aki.threshold, aki.threshold_policy) == (0, 1, 2, 2, 5, "sas_lt_5")
+    assert (aki.tp, aki.fp, aki.tn, aki.fn, aki.threshold, aki.threshold_policy) == (0, 1, 2, 2, 4, "sas_le_4")
 
     same_subset = metrics[(metrics.outcome == "any_aki") & (metrics.comparator == "spark")]
     assert same_subset.bootstrap_draw_sha256.nunique() == 1
@@ -135,7 +139,8 @@ def test_bootstrap_rank_matches_sklearn_with_ties_and_cluster_multiplicities():
         ("wrong_patient", "Score patients differ"),
         ("wrong_asa_class", "fixed classification"),
         ("wrong_sas_direction", "Score orientation"),
-        ("fake_spark_class", "fixed classification"),
+        ("wrong_spark_class", "fixed classification"),
+        ("missing_spark_class", "fixed classification"),
     ],
 )
 def test_rejects_mismatched_scores(study_inputs, change, error):
@@ -150,7 +155,9 @@ def test_rejects_mismatched_scores(study_inputs, change, error):
         mask = scores.comparator.eq("sas")
         scores.loc[mask, "risk_score"] = scores.loc[mask, "score"]
     else:
-        scores.loc[scores.comparator.eq("spark") & scores.score.notna(), "positive"] = 0
+        scores.loc[scores.comparator.eq("spark") & scores.score.eq(40), "positive"] = (
+            0 if change == "wrong_spark_class" else None
+        )
     with pytest.raises(ValueError, match=error):
         evaluate_scope(scope, scores, predictions, n_bootstrap=4)
 

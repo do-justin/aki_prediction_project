@@ -1,5 +1,6 @@
 """Write the clinical comparator supplement from matched aggregate results."""
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,21 +24,37 @@ INPUTS = {
 }
 PANEL = ["cohort_scope", "outcome", "comparator"]
 KEY = ["model_type", "feature_set"]
-OPERATING_POINTS = {"asa_ge_3": "ASA ≥III", "sas_lt_5": "SAS <5", "sas_le_7": "SAS ≤7"}
+OPERATING_POINTS = {"asa_ge_3": "ASA ≥III", "sas_le_4": "SAS ≤4", "sas_le_7": "SAS ≤7", "spark_ge_40": "SPARK ≥40"}
 BINARY_METRICS = ("sensitivity", "specificity", "precision", "f1", "accuracy")
+SPARK_CLASS_BANDS = {"A": "<20", "B": "20–<40", "C": "40–<60", "D": "≥60"}
+SPARK_MAPPING_HEADERS = ("Predictor", "VitalDB field or derivation", "Points")
+SPARK_MAPPING = (
+    ("Age", "age (years)", "<40: 0, 40–<60: 6, 60–<80: 9, ≥80: 13"),
+    ("Sex", "sex", "Female: 0, male: 8"),
+    ("Actual operative duration", "(opend − opstart) / 3,600 (hours)", "5 per hour, unrounded"),
+    ("Emergency operation", "emop", "7 if present, otherwise 0"),
+    ("Diabetes mellitus", "preop_dm", "4 if present, otherwise 0"),
+    ("Baseline eGFR", "2009 CKD-EPI from preop_cr, age and sex (mL/min/1.73 m²)",
+     "≥60: 0, 45–<60: 8, 30–<45: 15, 15–<30: 22. Undefined below 15."),
+    ("Hypoalbuminemia", "preop_alb (g/dL)", "8 if <3.5, otherwise 0"),
+    ("Anemia", "preop_hb (g/dL) and sex", "4 if <12 for females or <13 for males, otherwise 0"),
+    ("Hyponatremia", "preop_na (mmol/L)", "3 if <135, otherwise 0"),
+    ("Preoperative dipstick albuminuria", "Unavailable", "Omitted"),
+    ("Preoperative RAAS inhibitor use", "Unavailable", "Omitted"),
+)
 METHODS = (
     "In a supplemental post-development analysis, we benchmarked preoperative ASA physical status and "
     "end-of-operation Surgical Apgar Score (SAS) for 72-hour creatinine-defined AKI and observed ICU admission. "
-    "We evaluated the Adapted SPARK index (9 components) for AKI using actual operative duration. "
-    "Discrimination used the ordinal ASA class, 10 − SAS, and the sum of the nine observed SPARK components. "
-    "Fixed operating points were ASA ≥III, SAS <5 for AKI, and SAS ≤7 for ICU admission. The AKI cutoff was "
-    "supported by a study of emergency abdominal or cerebral surgery using two-day AKI ascertainment. A "
-    "radical cystectomy study also associated low SAS with AKI. The ICU cutoff was supported by consensus "
-    "guidance for elective major abdominal surgery. Adapted SPARK was evaluated for discrimination only. [1–6]",
-    "Adapted SPARK was restricted to the original surgical department categories represented in VitalDB "
-    "(general surgery, gynecology, and urology). Observable exclusions included operations under one hour, "
-    "nephrectomy, kidney transplantation, known kidney replacement therapy, and severe baseline renal "
-    "dysfunction. We used the 2009 creatinine-based CKD-EPI equation without the race coefficient. [6,7]",
+    "Discrimination used the ordinal ASA class and 10 − SAS. Fixed operating points were ASA ≥III for both "
+    "outcomes, SAS ≤4 for AKI, and SAS ≤7 for ICU admission. The SAS thresholds draw on evidence from "
+    "emergency surgery and consensus guidance for elective major abdominal surgery, respectively. A radical "
+    "cystectomy study also associated low SAS with AKI. [1–5]",
+    "For the Adapted SPARK index (9 components), we omitted preoperative dipstick albuminuria and "
+    "renin–angiotensin–aldosterone system (RAAS) inhibitor use and substituted actual for expected operative "
+    "duration. We retained the published weights for the nine available predictors and used the 2009 "
+    "creatinine-based CKD-EPI equation without the race multiplier. We evaluated the continuous adapted index "
+    "and the published ≥40-point operating point among operations in the existing VitalDB AKI cohort with "
+    "calculable scores. Published A–D boundaries defined descriptive score bands. [6,7]",
     "We paired each clinical score with calibrated, pooled outer-test predictions from LR, XGBoost and EBM "
     "on identical scorable operations. The models used preoperative inputs, all five waveforms, or both. "
     "Model classifications used the saved fold-specific thresholds. Average precision (AP) was primary and "
@@ -47,17 +64,13 @@ METHODS = (
     "each matched subset.",
 )
 LIMITATIONS = (
-    "ASA required a recorded valid class, SAS required usable operative heart rate, mean arterial pressure, "
-    "and estimated blood loss, and adapted SPARK required all nine retained predictors and ascertainable "
-    "eligibility restrictions. The original SPARK study used a first operation per patient, selected surgical "
-    "departments, and creatinine measurements extending to two weeks. The matched VitalDB analysis "
-    "retained repeat operations. The available fields limit ascertainment of original donor-history, "
-    "renal-history and preoperative creatinine-change exclusions. [6,7]",
-    "Replacing expected with actual duration moved the SPARK assessment to operation completion. VitalDB "
-    "lacks preoperative dipstick albuminuria and RAAS inhibitor use. With the retained definitions fixed, "
-    "those components could add 0–12 points. The bounds were used to describe sensitivity to the missing "
-    "components at the published 40-point boundary. The observed index contextualizes discrimination against "
-    "the SPARK framework. [6,7]",
+    "Each matched subset depended on availability of the required measurements. The VitalDB cohort retains "
+    "repeat operations and uses a 72-hour creatinine endpoint. The original SPARK study used the first "
+    "operation per patient, selected surgical departments, additional eligibility criteria, and creatinine "
+    "measurements extending to two weeks. Actual duration moves the adapted assessment to operation completion. "
+    "Omitting albuminuria and RAAS inhibitor use can lower raw scores and alter threshold performance. "
+    "The clinical benchmark applies to the nine-component adaptation. Published class risks apply to the "
+    "original instrument. [6,7]",
     "SAS used numeric monitor observations. Pathological bradyarrhythmias were unascertainable. A change "
     "in stored cuff pressure or a recording gap indicated a new reading, so identical consecutive cuff "
     "readings may have been missed. Estimated blood loss was a case summary with unverified availability "
@@ -114,9 +127,6 @@ def _discrimination_table(doc, measurements: pd.DataFrame, deltas: pd.DataFrame)
 
 
 def _operating_point_table(doc, measurements: pd.DataFrame, score) -> None:
-    if score.threshold_policy == "not_applicable":
-        note(doc, "Clinical operating point and binary metrics are N/A for the adapted SPARK index.")
-        return
     note(doc, f"Fixed comparator operating point {OPERATING_POINTS[score.threshold_policy]}.")
     table = add_table(doc, [1.11, 1.10, 0.99, 0.99, 0.99, 0.83, 0.99])
     row(table, [
@@ -143,11 +153,40 @@ def _selection_text(measurements: pd.DataFrame) -> str:
     ) if changes else ""
 
 
+def _spark_class_counts(output: Path) -> dict:
+    path = output / "score_manifest.json"
+    if not path.is_file():
+        return {}
+    manifest = json.loads(path.read_text())
+    return manifest.get("coverage", {}).get("main_shared", {}).get("spark", {}).get("numerical_class_counts", {})
+
+
+def _spark_class_text(counts: dict, n_operations: int) -> str:
+    if sum(counts.values()) != n_operations or not counts.keys() <= SPARK_CLASS_BANDS.keys():
+        raise ValueError("Observed SPARK classes differ from the matched denominator")
+    labels = [
+        f"{grade} ({bounds}) {counts.get(grade, 0):,} ({counts.get(grade, 0) / n_operations:.1%})"
+        for grade, bounds in SPARK_CLASS_BANDS.items()
+    ]
+    return "Descriptive adapted SPARK classes were " + ", ".join(labels) + "."
+
+
+def _spark_predictor_mapping(doc) -> str:
+    heading(doc, "Adapted SPARK predictor mapping")
+    table = add_table(doc, [1.55, 2.27, 3.16])
+    row(table, SPARK_MAPPING_HEADERS, header=True)
+    for components in SPARK_MAPPING:
+        row(table, components)
+    markdown_rows = (SPARK_MAPPING_HEADERS, ("---", "---", "---"), *SPARK_MAPPING)
+    return "\n".join("| " + " | ".join(items) + " |" for items in markdown_rows)
+
+
 def write_supplement(output: Path) -> tuple[Path, Path]:
     """Render each comparator on its own validated denominator."""
     metrics = pd.read_csv(output / "metrics.csv")
     deltas = pd.read_csv(output / "paired_comparisons.csv")
     coverage = pd.read_csv(output / "matched_coverage.csv")
+    spark_classes = _spark_class_counts(output)
     metric_panels = dict(tuple(metrics.groupby(PANEL, sort=False)))
     difference_panels = {
         panel: values.set_index(KEY + ["metric"], verify_integrity=True)
@@ -189,6 +228,10 @@ def write_supplement(output: Path) -> tuple[Path, Path]:
         if selection:
             note(doc, selection)
         _operating_point_table(doc, measurements, score)
+        class_summary = ""
+        if comparator == "spark" and spark_classes:
+            class_summary = _spark_class_text(spark_classes, denominator.n_operations)
+            note(doc, class_summary)
         ap = _estimate(score.ap, score.ap_ci_lower, score.ap_ci_upper)
         auroc = _estimate(score.auroc, score.auroc_ci_lower, score.auroc_ci_upper)
         sentence = (
@@ -198,8 +241,9 @@ def write_supplement(output: Path) -> tuple[Path, Path]:
             f"Outcome prevalence was {denominator.prevalence:.1%} in the matched subset and "
             f"{denominator.source_prevalence:.1%} in the original cohort."
         )
-        results.append(f"{sentence} {selection}".rstrip())
+        results.append(" ".join(filter(None, (sentence, selection, class_summary))))
 
+    spark_mapping = _spark_predictor_mapping(doc)
     for title, paragraphs in (("Methods", METHODS), ("Limitations", LIMITATIONS)):
         heading(doc, title)
         for paragraph in paragraphs:
@@ -213,6 +257,8 @@ def write_supplement(output: Path) -> tuple[Path, Path]:
         "tables from the supplemental Methods and Results.\n\n"
         "## Methods\n\n"
         + "\n\n".join(METHODS)
+        + "\n\n## Adapted SPARK predictor mapping\n\n"
+        + spark_mapping
         + "\n\n## Results\n\n"
         + "\n\n".join(results)
         + "\n\n## Limitations\n\n"

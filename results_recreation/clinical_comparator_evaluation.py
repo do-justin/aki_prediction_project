@@ -12,6 +12,7 @@ from sklearn.metrics import accuracy_score, average_precision_score, brier_score
 from data_preparation.artifact_metadata import file_sha256
 from data_preparation.cohort_scopes import selected_case_hash
 from reporting.manuscript_workspace.revision_data import FAMILIES, IDENTITY
+from results_recreation.clinical_spark import SPARK_THRESHOLD
 from results_recreation.metrics_summary import (
     PredictionSet,
     _bootstrap_interval,
@@ -26,7 +27,7 @@ BRANCH = "non_windowed"
 FEATURE_SETS = ("preop_only", "all_five_waveforms", "preop_and_all_five")
 OUTCOME_COMPARATORS = {"any_aki": ("asa", "sas", "spark"), "icu_admission": ("asa", "sas")}
 SCOPE_OUTCOMES = {"main_shared": tuple(OUTCOME_COMPARATORS), "icu_waveform_sensitivity": ("icu_admission",)}
-SAS_AKI_THRESHOLD = 5
+SAS_AKI_THRESHOLD = 4
 SAS_ICU_THRESHOLD = 7
 BOOTSTRAP_REPLICATES = 5000
 BOOTSTRAP_SEED = 0
@@ -187,7 +188,7 @@ def _check_predictions(scope: str, predictions: dict[tuple, PredictionSet]) -> d
     return checked
 
 
-def _score_inputs(matched: pd.DataFrame, comparator: str, outcome: str) -> tuple[np.ndarray, np.ndarray | None, float, str]:
+def _score_inputs(matched: pd.DataFrame, comparator: str, outcome: str) -> tuple[np.ndarray, np.ndarray, int, str]:
     score = matched.score.to_numpy(dtype=float)
     risk = matched.risk_score.to_numpy(dtype=float)
     if not np.isfinite(score).all() or not np.isfinite(risk).all():
@@ -204,16 +205,15 @@ def _score_inputs(matched: pd.DataFrame, comparator: str, outcome: str) -> tuple
         stored = matched.positive.notna().to_numpy()
         stored_class_valid = np.array_equal(score[stored] <= SAS_ICU_THRESHOLD, matched.positive.to_numpy()[stored])
         if outcome == "any_aki":
-            threshold, policy = SAS_AKI_THRESHOLD, "sas_lt_5"
-            positive = score < threshold
+            threshold, policy = SAS_AKI_THRESHOLD, "sas_le_4"
         else:
             threshold, policy = SAS_ICU_THRESHOLD, "sas_le_7"
-            positive = score <= threshold
+        positive = score <= threshold
     else:
-        threshold, policy = np.nan, "not_applicable"
+        threshold, policy = SPARK_THRESHOLD, "spark_ge_40"
         valid = (score >= 0) & (risk == score)
-        positive = None
-        stored_class_valid = matched.positive.isna().all()
+        positive = score >= threshold
+        stored_class_valid = np.array_equal(positive, matched.positive)
     if not valid.all() or not stored_class_valid:
         raise ValueError(f"Score orientation or fixed classification disagrees with the {comparator} protocol")
     return risk, positive, threshold, policy
@@ -244,11 +244,9 @@ def _point_rank_metrics(labels: np.ndarray, risk: np.ndarray) -> dict:
     }
 
 
-def _point_metrics(labels: np.ndarray, risk: np.ndarray, positive: np.ndarray | None, *, probability: bool) -> dict:
+def _point_metrics(labels: np.ndarray, risk: np.ndarray, positive: np.ndarray, *, probability: bool) -> dict:
     points = _point_rank_metrics(labels, risk)
     points["brier"] = float(brier_score_loss(labels, risk)) if probability else np.nan
-    if positive is None:
-        return points
     tn, fp, fn, tp = (int(value) for value in confusion_matrix(labels, positive, labels=[0, 1]).ravel())
     return points | {
         "sensitivity": tp / (tp + fn) if tp + fn else np.nan,

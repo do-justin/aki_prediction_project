@@ -26,7 +26,6 @@ from data_preparation.cohort_scopes import selected_case_hash
 from data_preparation.eeg import AMPLITUDE_PROTOCOL
 from data_preparation.vitaldb_native import VitalDBInventory, load_inventory
 from data_preparation.waveform_protocol import HARMONIZED_SAMPLING
-from results_recreation import clinical_procedure_mapping as procedures
 from results_recreation import clinical_score_functions as scores
 from results_recreation import clinical_spark as spark
 from results_recreation.clinical_comparator_evaluation import (
@@ -35,7 +34,7 @@ from results_recreation.clinical_comparator_evaluation import (
 
 
 REPO = Path(__file__).resolve().parents[1]
-PROTOCOL_VERSION = "vitaldb-clinical-comparators-v3"
+PROTOCOL_VERSION = "vitaldb-clinical-comparators-v4"
 SCOPES = {
     scope: tuple(dict.fromkeys(comparator for outcome in outcomes for comparator in OUTCOME_COMPARATORS[outcome]))
     for scope, outcomes in SCOPE_OUTCOMES.items()
@@ -43,13 +42,13 @@ SCOPES = {
 SCOPE_COLUMNS = {scope: f"in_{scope}" for scope in SCOPES}
 IDS = ["caseid", "subjectid"]
 RAW_COLUMNS = IDS + [
-    "age", "sex", "asa", "preop_dm", "emop", "dx", "opname", "department",
+    "age", "sex", "asa", "preop_dm", "emop", "department",
     "preop_hb", "preop_alb", "preop_cr", "preop_na", "intraop_ebl", "opstart", "opend",
 ]
 FROZEN_AUDIT_FILES = ("feasibility.json", "native_smoke.json", "tabular_scores.csv")
 SCORE_COLUMNS = IDS + [
     "comparator", "status", "reasons", "score", "risk_score", "positive",
-    "full_score_lower", "full_score_upper", "components_json", *SCOPE_COLUMNS.values(),
+    "score_class", "components_json", *SCOPE_COLUMNS.values(),
 ]
 
 
@@ -166,7 +165,7 @@ def load_blinded_inputs(study: Path, raw: Path) -> BlindedInputs:
 
 def _protocol_identity(inputs: BlindedInputs) -> dict:
     versioned_paths = [
-        Path(__file__), Path(scores.__file__), Path(spark.__file__), Path(procedures.__file__),
+        Path(__file__), Path(scores.__file__), Path(spark.__file__),
         REPO / "results_recreation/clinical_comparator_evaluation.py",
         REPO / "results_recreation/clinical_comparators.md",
     ]
@@ -181,7 +180,7 @@ def _protocol_identity(inputs: BlindedInputs) -> dict:
                 "native_tracks": list(scores.SAS_TRACKS),
                 "bin_seconds": scores.SAS_BIN_SECONDS,
                 "cuff_new_reading_gap_seconds": scores.SAS_CUFF_GAP_SECONDS,
-                "any_aki_positive_below": SAS_AKI_THRESHOLD,
+                "any_aki_positive_at_or_below": SAS_AKI_THRESHOLD,
                 "icu_admission_positive_at_or_below": SAS_ICU_THRESHOLD,
             },
         },
@@ -239,24 +238,6 @@ def _native_sample(inputs: BlindedInputs, size: int) -> list[dict]:
     ]
 
 
-def _spark_inputs(operation: dict) -> dict:
-    """Extract only previously reviewed named renal exclusions and dialysis evidence."""
-    name = procedures.normalize_procedure_text(operation["opname"])
-    dx = procedures.normalize_procedure_text(operation["dx"])
-    dialysis, _ = procedures._dialysis_status(dx)
-    present_operation = bool(name) and not procedures._RENAL_SURGERY_HISTORY.search(name)
-    # Explicit procurement labels can establish deceased-donor status. A
-    # recipient of a deceased-donor transplant has a different indication.
-    deceased_donor = name in {"deceased donor organ procurement", "cadaveric organ procurement"}
-    return {
-        **operation,
-        "nephrectomy": bool(procedures._NEPHRECTOMY.search(name)) if present_operation else None,
-        "kidney_transplant": bool(procedures._KIDNEY_TRANSPLANT.search(name)) if present_operation else None,
-        "known_dialysis": dialysis,
-        "deceased_donor": True if deceased_donor else None,
-    }
-
-
 def _status_counts(items: list[dict]) -> dict:
     return {
         "status": dict(Counter(item["status"] for item in items)),
@@ -277,58 +258,41 @@ def _amount_counts(values: list) -> dict[str, int]:
 def _spark_feasibility(cases: list[dict]) -> dict:
     scored = [case["spark"] for case in cases]
     available = [row for row in scored if row["status"] == "available"]
+    complete = sum(row["all_components_available"] for row in scored)
     value_counts = Counter(row["score"] for row in available)
-    class_40 = Counter(row["class_40_status"] for row in available)
-    determinate = len(available) - class_40["indeterminate"]
-    history_unknown = [row for row in scored if row["unascertainable_eligibility_reasons"]]
+    positive = sum(row["positive"] for row in available)
     percentiles = {}
     if available:
         summary = np.percentile([row["score"] for row in available], [0, 25, 50, 75, 100])
         percentiles = dict(zip(("min", "q1", "median", "q3", "max"), summary))
+    by_department: dict[str, Counter] = {}
+    for case in cases:
+        department = case["department"] or "Unavailable"
+        by_department.setdefault(department, Counter()).update([case["spark"]["status"]])
     return {
         **_status_counts(scored),
-        "all_nine_predictors_available": sum(row["all_components_available"] for row in scored),
-        "all_nine_predictors_available_fraction": (
-            sum(row["all_components_available"] for row in scored) / len(scored) if scored else None
-        ),
+        "all_nine_predictors_available": complete,
+        "all_nine_predictors_available_fraction": complete / len(scored) if scored else None,
         "scorable_fraction": len(available) / len(scored) if scored else None,
         "component_missingness": {
             component: sum(not row["component_available"][component] for row in scored)
             for component in scored[0]["component_available"]
         } if scored else {},
-        "observable_eligibility": dict(Counter(row["eligibility"] for row in scored)),
-        "known_ineligibility_reasons": dict(Counter(
-            reason for row in scored if row["eligibility"] == "ineligible"
-            for reason in row["eligibility_reasons"] if reason not in row["unascertainable_eligibility_reasons"]
-        )),
-        "operations_with_unascertainable_eligibility_criteria": len(history_unknown),
-        "scorable_with_unascertainable_source_criteria": sum(
-            bool(row["unascertainable_eligibility_reasons"]) for row in available
-        ),
-        "unascertainable_eligibility_reasons": dict(Counter(
-            reason for row in history_unknown
-            for reason in row["unascertainable_eligibility_reasons"]
-        )),
         "score_quantiles": percentiles,
         "unique_scores": len(value_counts),
         "operations_in_tied_scores": sum(count for count in value_counts.values() if count > 1),
-        "largest_tie_operations": max(value_counts.values(), default=0),
-        "operations_at_minimum": value_counts[min(value_counts)] if value_counts else 0,
-        "operations_at_maximum": value_counts[max(value_counts)] if value_counts else 0,
-        "operations_above_100_points": sum(count for value, count in value_counts.items() if value > 100),
-        "original_class_determinate": sum(row["full_class_determinate"] for row in available),
-        "original_class_indeterminate": sum(not row["full_class_determinate"] for row in available),
-        "class_40_boundary": {
-            "counts": dict(class_40),
-            "determinate_fraction": determinate / len(available) if available else None,
-            "indeterminate_fraction": class_40["indeterminate"] / len(available) if available else None,
-        },
+        "numerical_class_counts": _spark_class_counts(row["score_class"] for row in available),
+        "positive_at_or_above_40": positive,
+        "positive_fraction": positive / len(available) if available else None,
         "operations_by_department_and_score_status": {
-            department: dict(Counter(case["spark"]["status"] for case in cases
-                                     if (case["department"] or "Unavailable") == department))
-            for department in sorted({case["department"] or "Unavailable" for case in cases})
+            department: dict(counts) for department, counts in by_department.items()
         },
     }
+
+
+def _spark_class_counts(classes) -> dict[str, int]:
+    counts = Counter(classes)
+    return {score_class: counts[score_class] for score_class in "ABCD"}
 
 
 def _audit(inputs: BlindedInputs, output: Path, sample_size: int, command: list[str]) -> None:
@@ -343,7 +307,7 @@ def _audit(inputs: BlindedInputs, output: Path, sample_size: int, command: list[
         tabular_scores.append(_score_row(operation, "asa", asa))
         case = {**operation, "asa": asa}
         if operation["in_main_shared"]:
-            adapted = spark.spark_score(_spark_inputs(operation))
+            adapted = spark.spark_score(operation)
             case["spark"] = adapted
             tabular_scores.append(_score_row(operation, "spark", adapted))
         cases.append(case)
@@ -392,15 +356,14 @@ def _check_protocol(inputs: BlindedInputs, output: Path) -> str:
 
 def _score_row(operation: dict, comparator: str, score: dict) -> dict:
     core = ("status", "reasons", "score", "risk_score", "positive")
-    bounds = ("full_score_lower", "full_score_upper")
     return {
         **{field: operation[field] for field in (*IDS, *SCOPE_COLUMNS.values())},
         **{field: score[field] for field in core},
         "comparator": comparator,
         "positive": None if score["positive"] is None else int(score["positive"]),
         "reasons": "|".join(score["reasons"]),
-        **{field: score.get(field) for field in bounds},
-        "components_json": _json({k: v for k, v in score.items() if k not in (*core, *bounds)}),
+        "score_class": score.get("score_class"),
+        "components_json": _json({k: v for k, v in score.items() if k not in (*core, "score_class")}),
     }
 
 
@@ -410,7 +373,7 @@ def _score_operation(inputs: BlindedInputs, operation: dict) -> list[dict]:
         _score_row(operation, "sas", scores.sas_from_native(inputs.inventory, operation)),
     ]
     if operation["in_main_shared"]:
-        records.append(_score_row(operation, "spark", spark.spark_score(_spark_inputs(operation))))
+        records.append(_score_row(operation, "spark", spark.spark_score(operation)))
     return records
 
 
@@ -421,9 +384,7 @@ def _score_coverage(records: list[dict], comparator: str) -> dict:
     ])
     available = [row for row in records if row["status"] == "available"]
     if comparator == "spark":
-        status["class_40_boundary_counts"] = dict(Counter(
-            json.loads(row["components_json"])["class_40_status"] for row in available
-        ))
+        status["numerical_class_counts"] = _spark_class_counts(row["score_class"] for row in available)
     else:
         status["score_counts"] = dict(Counter(int(row["score"]) for row in available))
     if comparator == "sas":
