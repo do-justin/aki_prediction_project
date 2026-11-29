@@ -759,8 +759,12 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
                 _discrimination(curves, "non_windowed", kind, manuscript=manuscript, asa_curve=asa_curve), out, label,
             ))
         if clinical is not None:
-            captions["Figure 3"] += (
-                " The dotted ASA physical status curve and its AUC use the full shared cohort for each outcome."
+            captions["Figure 3"] = (
+                "Receiver operating characteristic curves from pooled held-out predictions for whole-operation models. "
+                "AUROC values follow the order of the three model inputs in the legend. Combined uses preoperative "
+                "inputs and all five waveforms. The dash-dot ASA-PS curve uses the full shared cohort for each outcome "
+                "and its AUROC is shown in the left panel. ASA-PS, American Society of Anesthesiologists physical "
+                "status. The dashed diagonal indicates chance."
             )
             companion = out / "companion" / "clinical_scores"
             companion.mkdir(parents=True)

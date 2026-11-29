@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.text import Text
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 import pandas as pd
@@ -29,7 +30,7 @@ MANUSCRIPT_CHANNELS = {key: label for key, label in CHANNELS.items() if key != "
 CONTRASTS = dict(zip((*EEG_BASELINE_PAIRS, *EEG_INCREMENT_PAIRS),
                      ("(P + W4) − P", "(P + W5) − P", "(P + W5) − (P + W4)", "W5 − W4"), strict=True))
 METRICS = {"auprc": "AP", "auroc": "AUROC"}
-ASA_LINE = {"color": "#444444", "ls": ":", "lw": 1.25}
+ASA_LINE = {"color": "#444444", "ls": "-.", "lw": 1.25}
 
 
 def input_line(key, *, manuscript=False):
@@ -47,10 +48,11 @@ def _reference(label, *, linestyle="--"):
     return Line2D([0], [0], color=style.color("reference"), ls=linestyle, label=label)
 
 
-def _input_legend(fig, inputs, *references, columns=None, manuscript=False):
+def _input_legend(fig, inputs, *references, columns=None, manuscript=False, labels=None):
     if manuscript:
+        labels = labels or {key: ORIGINAL_INPUTS[MANUSCRIPT_INPUT_KEYS[key]] for key in inputs}
         handles = [Line2D([0], [0], **input_line(key, manuscript=True),
-                          label=ORIGINAL_INPUTS[MANUSCRIPT_INPUT_KEYS[key]]) for key in inputs]
+                          label=labels[key]) for key in inputs]
         if len(references) == 1:
             original.legend(fig, [*handles, *references])
             return
@@ -81,11 +83,12 @@ def discrimination(curves, branch, kind, *, manuscript=False, asa_curve: pd.Data
     if asa_curve is not None and not asa_curve.empty:
         asa_curve = asa_curve[asa_curve.branch.eq(branch) & asa_curve.outcome.isin(outcomes)]
         asa_by_outcome = {outcome: rows for outcome, rows in asa_curve.groupby("outcome")}
+    clinical_roc = manuscript and kind == "roc" and bool(asa_by_outcome)
     fig, axes = original.setup(len(outcomes), 3, 80 if len(outcomes) == 1 else 155,
                                sharex=True, sharey=True, squeeze=False)
     for i, (outcome, title) in enumerate(outcomes.items()):
         asa = asa_by_outcome.get(outcome)
-        for j, (family, (short, _)) in enumerate(FAMILIES.items()):
+        for j, (family, (short, full)) in enumerate(FAMILIES.items()):
             ax = axes[i, j]
             frame = selected[selected.outcome.eq(outcome) & selected.model_type.eq(family)]
             scores = []
@@ -101,26 +104,36 @@ def discrimination(curves, branch, kind, *, manuscript=False, asa_curve: pd.Data
                 xlabel, ylabel = "False-positive rate", "True-positive rate"
             ax.set(xlim=(0, 1), ylim=(0, 1), xticks=[0, .5, 1], yticks=[0, .5, 1])
             score_label = " / ".join(scores[:3])
-            if not manuscript:
+            if clinical_roc:
+                score_label = f"AUROC  {score_label}"
+            elif not manuscript:
                 score_label += "\n" + " / ".join(scores[3:])
             if asa is not None:
                 ax.plot(asa.x, asa.y, **ASA_LINE)
                 if j == 0:
-                    metric = "AP" if kind == "pr" else "AUC"
-                    score_label += f"\nASA {metric} {asa.score.iloc[0]:.3f}"
+                    metric = "AP" if kind == "pr" else "AUROC"
+                    score_label += f"\nASA-PS {metric} {asa.score.iloc[0]:.3f}"
             ax.text(.03, .05 if kind == "roc" else .09, score_label,
                     transform=ax.transAxes, fontsize=8, va="bottom",
                     bbox={"facecolor": "white", "edgecolor": "none", "alpha": .9, "pad": 1})
-            original.panel(ax, i, j, 3, f"{title} · {short}")
+            if clinical_roc:
+                model = full if family != "ebm" else "Explainable boosting machine"
+                ax.set_title(f"{chr(97 + 3 * i + j)}  {title}\n{model}", loc="left")
+            else:
+                original.panel(ax, i, j, 3, f"{title} · {short}")
             if j == 0:
                 ax.set_ylabel(ylabel)
             if i == len(outcomes) - 1:
                 ax.set_xlabel(xlabel)
     references = [_reference("Chance" if kind == "roc" else "Outcome prevalence")]
     if asa_by_outcome:
-        references.insert(0, Line2D([0], [0], **ASA_LINE, label="ASA physical status"))
+        references.insert(0, Line2D([0], [0], **ASA_LINE, label="ASA-PS"))
         selected = pd.concat([selected, asa_curve], ignore_index=True)
-    _input_legend(fig, inputs, *references, columns=3, manuscript=manuscript)
+    labels = dict(zip(inputs, ("Preoperative", "Waveforms", "Combined"), strict=True)) if clinical_roc else None
+    _input_legend(fig, inputs, *references, columns=5 if clinical_roc else 3, manuscript=manuscript, labels=labels)
+    if clinical_roc:
+        for text in fig.findobj(match=Text):
+            text.set_fontfamily(["Times New Roman", "Liberation Serif"])
     return fig, selected
 
 

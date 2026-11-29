@@ -192,7 +192,12 @@ def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monke
     fig, plotted = discrimination({"roc": curves}, "non_windowed", "roc", manuscript=True, asa_curve=sealed.asa_curves["roc"])
     pd.testing.assert_frame_equal(plotted.loc[plotted.model_type.eq("clinical_score"), sealed.asa_curves["roc"].columns]
                                   .reset_index(drop=True), sealed.asa_curves["roc"])
-    assert any("ASA AUC" in text.get_text() for ax in fig.axes for text in ax.texts)
+    assert sum("ASA-PS AUROC" in text.get_text() for ax in fig.axes for text in ax.texts) == 2
+    assert [text.get_text() for text in fig.legends[0].texts] == [
+        "Preoperative", "Waveforms", "Combined", "ASA-PS", "Chance",
+    ]
+    assert "Logistic regression" in fig.axes[0].get_title(loc="left")
+    assert "Explainable boosting machine" in fig.axes[2].get_title(loc="left")
     fig.canvas.draw()
     assert fig.bbox.contains(*fig.legends[0].get_window_extent().p0)
     assert fig.bbox.contains(*fig.legends[0].get_window_extent().p1)
