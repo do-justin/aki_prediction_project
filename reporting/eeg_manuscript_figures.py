@@ -29,6 +29,7 @@ MANUSCRIPT_CHANNELS = {key: label for key, label in CHANNELS.items() if key != "
 CONTRASTS = dict(zip((*EEG_BASELINE_PAIRS, *EEG_INCREMENT_PAIRS),
                      ("(P + W4) − P", "(P + W5) − P", "(P + W5) − (P + W4)", "W5 − W4"), strict=True))
 METRICS = {"auprc": "AP", "auroc": "AUROC"}
+ASA_LINE = {"color": "#444444", "ls": ":", "lw": 1.25}
 
 
 def input_line(key, *, manuscript=False):
@@ -50,14 +51,16 @@ def _input_legend(fig, inputs, *references, columns=None, manuscript=False):
     if manuscript:
         handles = [Line2D([0], [0], **input_line(key, manuscript=True),
                           label=ORIGINAL_INPUTS[MANUSCRIPT_INPUT_KEYS[key]]) for key in inputs]
-        original.legend(fig, [*handles, *references])
-        return
-    handles = [Line2D([0], [0], **input_line(key), label=INPUTS[key]) for key in inputs]
+        if len(references) == 1:
+            original.legend(fig, [*handles, *references])
+            return
+    else:
+        handles = [Line2D([0], [0], **input_line(key), label=INPUTS[key]) for key in inputs]
     handles.extend(references)
     columns = columns or len(handles)
     # Matplotlib lays out legend handles by column. Read across rows in score order.
     ordered = [handle for col in range(columns) for handle in handles[col::columns]]
-    fig.legend(handles=ordered, loc="outside lower center", ncols=columns)
+    fig.legend(handles=ordered, loc="outside lower center", ncols=columns, frameon=False if manuscript else None)
 
 
 def _pairs(frame, pairs):
@@ -68,15 +71,20 @@ def _pairs(frame, pairs):
     ], ignore_index=True)
 
 
-def discrimination(curves, branch, kind, *, manuscript=False):
+def discrimination(curves, branch, kind, *, manuscript=False, asa_curve: pd.DataFrame | None = None):
     if kind == "calibration":
         return calibration(curves, branch, manuscript=manuscript)
     inputs = MANUSCRIPT_INPUTS if manuscript else EEG_CORE
     selected = curves[kind].loc[lambda df: df.branch.eq(branch) & df.feature_set.isin(inputs)].copy()
     outcomes = {key: label for key, label in OUTCOMES.items() if key in set(selected.outcome)}
+    asa_by_outcome = {}
+    if asa_curve is not None and not asa_curve.empty:
+        asa_curve = asa_curve[asa_curve.branch.eq(branch) & asa_curve.outcome.isin(outcomes)]
+        asa_by_outcome = {outcome: rows for outcome, rows in asa_curve.groupby("outcome")}
     fig, axes = original.setup(len(outcomes), 3, 80 if len(outcomes) == 1 else 155,
                                sharex=True, sharey=True, squeeze=False)
     for i, (outcome, title) in enumerate(outcomes.items()):
+        asa = asa_by_outcome.get(outcome)
         for j, (family, (short, _)) in enumerate(FAMILIES.items()):
             ax = axes[i, j]
             frame = selected[selected.outcome.eq(outcome) & selected.model_type.eq(family)]
@@ -95,6 +103,11 @@ def discrimination(curves, branch, kind, *, manuscript=False):
             score_label = " / ".join(scores[:3])
             if not manuscript:
                 score_label += "\n" + " / ".join(scores[3:])
+            if asa is not None:
+                ax.plot(asa.x, asa.y, **ASA_LINE)
+                if j == 0:
+                    metric = "AP" if kind == "pr" else "AUC"
+                    score_label += f"\nASA {metric} {asa.score.iloc[0]:.3f}"
             ax.text(.03, .05 if kind == "roc" else .09, score_label,
                     transform=ax.transAxes, fontsize=8, va="bottom",
                     bbox={"facecolor": "white", "edgecolor": "none", "alpha": .9, "pad": 1})
@@ -103,8 +116,11 @@ def discrimination(curves, branch, kind, *, manuscript=False):
                 ax.set_ylabel(ylabel)
             if i == len(outcomes) - 1:
                 ax.set_xlabel(xlabel)
-    _input_legend(fig, inputs, _reference("Chance" if kind == "roc" else "Outcome prevalence"), columns=3,
-                  manuscript=manuscript)
+    references = [_reference("Chance" if kind == "roc" else "Outcome prevalence")]
+    if asa_by_outcome:
+        references.insert(0, Line2D([0], [0], **ASA_LINE, label="ASA physical status"))
+        selected = pd.concat([selected, asa_curve], ignore_index=True)
+    _input_legend(fig, inputs, *references, columns=3, manuscript=manuscript)
     return fig, selected
 
 

@@ -32,13 +32,14 @@ from model_creation.split_plan import merged_branch_path
 from reporting import publication_style as style
 from reporting.cohort_flow import CohortStage
 from reporting.display_dictionary import load_display_dictionary
+from reporting.eeg_clinical_scores import load_clinical_scores
 from reporting.eeg_explanations import NUMERIC_FOLD_FILES
 from reporting.eeg_manuscript_figures import (
     CALIBRATION_INPUTS, MANUSCRIPT_CALIBRATION_INPUTS, channels as _channels, contrasts as _contrast,
     decision_curves as _dca, discrimination as _discrimination,
 )
 from reporting.eeg_manuscript_tables import (
-    COHORT_SOURCES, PREDICTOR_DICTIONARIES, WAVEFORM_RATE_TRACKS, add_table_display, descriptive_tables,
+    CLINICAL_SCORE_TABLE_TITLE, COHORT_SOURCES, PREDICTOR_DICTIONARIES, WAVEFORM_RATE_TRACKS, add_table_display, descriptive_tables,
     performance_table, predictor_tables,
 )
 from reporting.figure_rendering import save_report_figure_bundle
@@ -56,13 +57,16 @@ from runtime_resources import resource_snapshot
 
 SCOPES = {"main_shared": "Shared AKI/ICU", "icu_waveform_sensitivity": "Broader ICU"}
 MANUSCRIPT_LAYOUT = "five-waveform-manuscript"
+CLINICAL_SCORE_LAYOUT = "five-waveform-manuscript-clinical-scores"
 CLINICAL_FLOW_SOURCE = "aki_preop_processed.csv.metadata.json"
 LABELS = {
     "pleth_only": "PPG", "ecg_only": "ECG", "co2_only": "CO₂", "awp_only": "Airway pressure", "eeg_only": "EEG",
 }
 MAIN = ("Figure 1", "Table 1", "Table 2", "Figure 2", "Figure 3", "Figure 4", "Figure 5")
+MAIN_WITH_CLINICAL_SCORES = (*MAIN[:3], "Table 3", *MAIN[3:])
 SUPPLEMENT = ("Table S1", "Table S2", *(f"Figure S{i}" for i in range(3, 11)))
 TITLES = {**FIGURE_TITLES, "Table 1": "Cohort characteristics", "Table 2": "Performance by input configuration",
+          "Table 3": CLINICAL_SCORE_TABLE_TITLE,
           "Table S1": "Predictors and feature extraction", "Table S2": "Main and broader ICU cohorts"}
 CI_NOTE = "95% patient-cluster intervals are conditional on the saved outer-fold fits."
 CAPTIONS = {
@@ -442,14 +446,14 @@ def _pdf_renderer():
     raise RuntimeError("LibreOffice Writer is required for manuscript-layout PDF proofs. Set AKI_EEG_SOFFICE to its executable.")
 
 
-def _books(out, tables, *, pdf_renderer=None, captions=CAPTIONS, manuscript=False):
+def _books(out, tables, *, pdf_renderer=None, captions=CAPTIONS, manuscript=False, main_displays=MAIN):
     pdf_renderer = pdf_renderer or _pdf_renderer()
     write_table = partial(add_table_display, manuscript=True) if manuscript else add_table_display
     books = {}
     with tempfile.TemporaryDirectory(prefix="eeg-word-proofs-") as temporary:
         staging = Path(temporary)
         proof_sources = []
-        for inventory, stem in ((MAIN, "Main_Figures_and_Tables"), (SUPPLEMENT, "Supplementary_Figures_and_Tables")):
+        for inventory, stem in ((main_displays, "Main_Figures_and_Tables"), (SUPPLEMENT, "Supplementary_Figures_and_Tables")):
             doc = document(stem.replace("_", " "))
             figure_labels, table_count = [], 0
             for index, label in enumerate(inventory):
@@ -639,7 +643,7 @@ def _fold_worker_count(requested: int | None) -> int:
     return min(available, budget, memory_workers, requested if requested is not None else available)
 
 
-def _manuscript_destination(output, artifact_root, processed, *, sampling=LEGACY_SAMPLING):
+def _manuscript_destination(output, artifact_root, processed, *, sampling=LEGACY_SAMPLING, layout=MANUSCRIPT_LAYOUT):
     output = output.expanduser().resolve()
     results = artifact_root / "results/catch22"
     protected = (processed, artifact_root / "pilot", artifact_root / "control",
@@ -653,21 +657,24 @@ def _manuscript_destination(output, artifact_root, processed, *, sampling=LEGACY
             previous = json.loads(_within(output / "display_manifest.json", output).read_text())
         except (OSError, ValueError):
             previous = {}
-        if not isinstance(previous, dict) or previous.get("display_layout") != MANUSCRIPT_LAYOUT:
-            raise ValueError(f"Expected an empty output directory or an existing five-waveform manuscript: {output}")
+        if not isinstance(previous, dict) or previous.get("display_layout") != layout:
+            raise ValueError(f"Expected an empty output directory or an existing manuscript with layout {layout}: {output}")
         if previous.get("waveform_sampling", {}).get("protocol", LEGACY_SAMPLING) != sampling:
             raise ValueError(f"Choose a separate manuscript output for the different waveform sampling protocol: {output}")
     return output
 
 
 def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | None = None,
-                 manuscript_output: Path | None = None) -> Path:
+                 manuscript_output: Path | None = None, clinical_score_root: Path | None = None) -> Path:
     from reporting.eeg_manuscript_explanations import (
         heldout_figure, importance_figure, manuscript_explanation_sources, manuscript_response_support, response_figure,
     )
 
-    pdf_renderer = _pdf_renderer()
     manuscript = manuscript_output is not None
+    if clinical_score_root is not None and not manuscript:
+        raise ValueError("Clinical score displays require a separate manuscript output")
+    manuscript_layout = CLINICAL_SCORE_LAYOUT if clinical_score_root is not None else MANUSCRIPT_LAYOUT
+    pdf_renderer = _pdf_renderer()
     artifact_root = artifact_root.resolve()
     processed = _within(processed, artifact_root)
     pilot = _within(artifact_root / "pilot/protocol_freeze.json", artifact_root)
@@ -683,8 +690,13 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         raise ValueError("EEG reporting requires a validated split and feature plan")
     waveform_sampling = _saved_waveform_sampling(processed, preflight, protocol)
     sampling = waveform_sampling["protocol"]
-    output = (_manuscript_destination(manuscript_output, artifact_root, processed, sampling=sampling) if manuscript
+    output = (_manuscript_destination(manuscript_output, artifact_root, processed,
+                                      sampling=sampling, layout=manuscript_layout) if manuscript
               else _within(artifact_root / "results/catch22/eeg_report", artifact_root))
+    if clinical_score_root is not None:
+        clinical_score_root = clinical_score_root.expanduser().resolve()
+        if output.is_relative_to(clinical_score_root) or clinical_score_root.is_relative_to(output):
+            raise ValueError("The manuscript output must be separate from the clinical score study")
     enforce_storage_policy({"five_waveform_manuscript" if manuscript else "eeg_report": output})
     if not manuscript:
         fold_workers = _fold_worker_count(fold_workers)
@@ -708,21 +720,30 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         clinical_source = _within(processed / CLINICAL_FLOW_SOURCE, processed)
     raw = get_raw_dir(Path(__file__).resolve().parents[1])
     table_1, table_s2 = descriptive_tables(studies, processed, attrition)
+    clinical = load_clinical_scores(clinical_score_root, shared) if clinical_score_root is not None else None
+    main_displays = MAIN_WITH_CLINICAL_SCORES if clinical is not None else MAIN
     table_2, performance = performance_table(shared, artifact_root=artifact_root, manuscript=manuscript)
     table_s1 = predictor_tables(shared, extractor_version=protocol["versions"]["pycatch22"], raw=raw,
                                 eeg_protocol=protocol["protocol"], sampling=waveform_sampling, manuscript=manuscript)
+    tables = {"Table 1": (table_1,), "Table 2": (table_2,), "Table S1": table_s1, "Table S2": (table_s2,)}
+    if clinical is not None:
+        table_3, clinical_performance = performance_table(
+            shared, artifact_root=artifact_root, manuscript=True, clinical_scores=clinical.metrics,
+        )
+        tables["Table 3"] = (table_3,)
     output.mkdir(parents=True, exist_ok=True)
     if not manuscript:
         fold_fingerprint = _fold_export_fingerprint()
         fold_caches = _published_fold_cache(output, fold_fingerprint)
     with tempfile.TemporaryDirectory(prefix=".building-", dir=output) as work, style.style_context():
         out = Path(work)
-        tables = {"Table 1": (table_1,), "Table 2": (table_2,), "Table S1": table_s1, "Table S2": (table_s2,)}
         for label, frames in tables.items():
             for index, frame in enumerate(frames):
                 suffix = f"_{index + 1}" if len(frames) > 1 else ""
                 frame.to_csv(out / f"{label.replace(' ', '_')}{suffix}.csv", index=False)
         performance.to_csv(out / "Table_2_source_metrics.csv", index=False)
+        if clinical is not None:
+            clinical_performance.to_csv(out / "Table_3_source_metrics.csv", index=False)
         shutil.copyfile(attrition_path, out / "cohort_attrition.json")
         shutil.copyfile(attrition_path.with_name("eeg_operation_attrition.csv"), out / "eeg_operation_attrition.csv")
         shutil.copyfile(gate, out / "eeg_split_and_feature_plan.json")
@@ -740,7 +761,19 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
             _save_figure(*_figure_args(_channels(shared, metric, manuscript=manuscript), out, label))
         curves = _curve_tables(shared)
         for label, kind in (("Figure 3", "roc"), ("Figure S3", "pr"), ("Figure S4", "calibration")):
-            _save_figure(*_figure_args(_discrimination(curves, "non_windowed", kind, manuscript=manuscript), out, label))
+            asa_curve = clinical.asa_curves["roc"] if clinical is not None and kind == "roc" else None
+            _save_figure(*_figure_args(
+                _discrimination(curves, "non_windowed", kind, manuscript=manuscript, asa_curve=asa_curve), out, label,
+            ))
+        if clinical is not None:
+            captions["Figure 3"] += (
+                " The dotted ASA physical status curve and its AUC use the full shared cohort for each outcome."
+            )
+            companion = out / "companion" / "clinical_scores"
+            companion.mkdir(parents=True)
+            pr = _discrimination(curves, "non_windowed", "pr", manuscript=True, asa_curve=clinical.asa_curves["pr"])
+            _save_figure(*_figure_args(pr, companion, "asa_precision_recall"))
+            shutil.copyfile(clinical.supplement, companion / "clinical_score_results.docx")
         calibration_inputs = MANUSCRIPT_CALIBRATION_INPUTS if manuscript else CALIBRATION_INPUTS
         curves["risk_support"].loc[lambda df: df.branch.eq("non_windowed") & df.feature_set.isin(calibration_inputs)
                                   ].to_csv(out / "Figure_S4.risk_support.csv", index=False)
@@ -768,9 +801,10 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
             if scope == "icu_waveform_sensitivity":
                 for metric in ("auprc", "auroc"):
                     _save_figure(*_figure_args(_channels(study, metric), companion, f"channel_{metric}"))
-        books = _books(out, tables, pdf_renderer=pdf_renderer, captions=captions, manuscript=manuscript)
+        books = _books(out, tables, pdf_renderer=pdf_renderer, captions=captions, manuscript=manuscript,
+                       main_displays=main_displays)
         ledger = {"study_profile": "eeg", "books": books, "style_sha256": style.STYLE_SHA256,
-                  "display_layout": MANUSCRIPT_LAYOUT if manuscript else "manuscript-revision",
+                  "display_layout": manuscript_layout if manuscript else "manuscript-revision",
                   "eeg_protocol": protocol, "waveform_sampling": waveform_sampling, "split_preflight_sha256": gate_sha,
                   "delta_convention": "Candidate minus reference. Lower Brier scores indicate better performance.",
                   "intervals": "Patient-cluster percentile intervals conditional on saved fits. Ablations are nominal and exploratory.",
@@ -780,7 +814,7 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
                                                    for name in PREDICTOR_DICTIONARIES},
                   "displays": {label: {"title": TITLES[label], "files": sorted(p.name for p in out.glob(
                       f"{label.replace(' ', '_')}.*" if label.startswith("Figure") else f"{label.replace(' ', '_')}*"))}
-                      for label in (*MAIN, *SUPPLEMENT)},
+                      for label in (*main_displays, *SUPPLEMENT)},
                   "attrition": {"file": str(attrition_path), "sha256": file_sha256(attrition_path)},
                   "sources": {scope: {"run_manifest": str(study["manifest_path"]),
                                       "run_manifest_sha256": file_sha256(study["manifest_path"]),
@@ -799,6 +833,10 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
                     "eeg_study.py", "eeg_manuscript_figures.py", "eeg_manuscript_tables.py", "eeg_manuscript_explanations.py",
                 )
             }
+            if clinical is not None:
+                ledger["clinical_scores"] = clinical.source
+                source = Path(__file__).with_name("eeg_clinical_scores.py")
+                ledger["rendering_sources_sha256"][f"reporting/{source.name}"] = file_sha256(source)
         else:
             ledger["fold_export_fingerprint"] = fold_fingerprint
         for path in sorted(out.rglob("*")):
@@ -827,9 +865,11 @@ def main():
                         help="Maximum fold export processes (default: available report CPU budget)")
     parser.add_argument("--manuscript-output", type=Path,
                         help="Write a separate five-waveform manuscript package from the amplitude-screened study")
+    parser.add_argument("--clinical-score-root", type=Path,
+                        help="Add sealed clinical scores to Table 3 and ASA to Figure 3 in the manuscript package")
     args = parser.parse_args()
     print(build_report(args.artifact_root, args.processed_dir, fold_workers=args.fold_workers,
-                       manuscript_output=args.manuscript_output))
+                       manuscript_output=args.manuscript_output, clinical_score_root=args.clinical_score_root))
 
 
 if __name__ == "__main__":

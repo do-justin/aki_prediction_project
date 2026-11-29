@@ -72,6 +72,102 @@ def test_manuscript_destination_preserves_existing_packages(tmp_path):
     manuscript.mkdir()
     (manuscript / manifest.name).write_text(json.dumps({"display_layout": eeg_study.MANUSCRIPT_LAYOUT}))
     assert eeg_study._manuscript_destination(manuscript, study, processed) == manuscript
+    with pytest.raises(ValueError, match="Expected an empty output directory"):
+        eeg_study._manuscript_destination(manuscript, study, processed, layout=eeg_study.CLINICAL_SCORE_LAYOUT)
+
+
+def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monkeypatch):
+    import matplotlib.pyplot as plt
+    from data_preparation.artifact_metadata import file_sha256
+    from data_preparation.cohort_scopes import selected_case_hash
+    from reporting import eeg_manuscript_tables as tables
+    from reporting.eeg_clinical_scores import load_clinical_scores
+    from reporting.eeg_manuscript_figures import MANUSCRIPT_INPUTS, discrimination
+    from reporting.manuscript_workspace.revision_data import FAMILIES, OUTCOMES
+    from reporting.manuscript_workspace.revise_publication import document
+    from results_recreation.clinical_comparator_evaluation import OUTCOME_COMPARATORS, _point_rank_metrics
+    from results_recreation.metrics_summary import _evaluation_hash
+
+    reference = pd.DataFrame({
+        "caseid": [1, 2, 3, 4], "subjectid": [10, 20, 30, 40],
+        "y_true": [0, 1, 0, 1], "repeat_id": 0, "outer_fold_id": [0, 1, 1, 0],
+    })
+    eeg_manifest = tmp_path / "run_manifest.json"
+    eeg_manifest.write_text("{}")
+    clinical, score_rows = [], []
+    for comparator, scores, risks, flags, n in (
+        ("asa", [1, 2, 3, 4], [1, 2, 3, 4], [0, 0, 1, 1], 4),
+        ("sas", [8, 7, 5, 1], [2, 3, 5, 9], [0, 1, 1, 1], 4),
+        ("spark", [20, 40, 60, np.nan], [20, 40, 60, np.nan], [0, 1, 1, np.nan], 3),
+    ):
+        score_rows.append(reference[["caseid", "subjectid"]].assign(
+            comparator=comparator, score=scores, risk_score=risks, positive=flags,
+            status=["available" if i < n else "missing" for i in range(4)], in_main_shared=True,
+        ))
+        matched = reference.head(n)
+        for outcome in [name for name, registered in OUTCOME_COMPARATORS.items() if comparator in registered]:
+            clinical.append({
+                "cohort_scope": "main_shared", "outcome": outcome, "comparator": comparator,
+                "model_type": "clinical_score", "feature_set": comparator, "branch": "non_windowed",
+                "n_operations": n, "n_events": int(matched.y_true.sum()), "prevalence": matched.y_true.mean(),
+                "matched_case_hash": selected_case_hash(matched), "evaluation_case_hash": _evaluation_hash(matched),
+                **_point_rank_metrics(matched.y_true.to_numpy(), np.array(risks[:n])),
+                "ap_ci_lower": .1, "ap_ci_upper": 1., "auroc_ci_lower": .1, "auroc_ci_upper": 1.,
+            })
+    pd.concat(score_rows).to_csv(tmp_path / "scores.csv", index=False)
+    pd.DataFrame(clinical).to_csv(tmp_path / "metrics.csv", index=False)
+    supplement = tmp_path / "clinical_comparator_supplement.docx"
+    document("Clinical score supplement").save(supplement)
+    case_hash = selected_case_hash(reference)
+    (tmp_path / "evaluation_manifest.json").write_text(json.dumps({
+        "scopes": {"main_shared": {"status": "evaluated", "source": {
+            "selected_case_hash": case_hash, "run_manifest_sha256": file_sha256(eeg_manifest),
+        }}},
+        "scores_sha256": file_sha256(tmp_path / "scores.csv"),
+        "artifacts": {name: file_sha256(tmp_path / name) for name in ("metrics.csv", supplement.name)},
+    }))
+    models = {
+        "manifest_path": eeg_manifest,
+        "manifest": {"branch_rosters": {"non_windowed": {"selected_case_hash": case_hash}}},
+        "predictions": {("ebm", outcome, "non_windowed", "preop_only"): SimpleNamespace(df=reference)
+                        for outcome in OUTCOMES},
+        "metrics": pd.DataFrame([
+            {"outcome": outcome, "model_type": family, "branch": branch, "feature_set": features,
+             **{name: value for metric in ("auprc", "auroc", "brier")
+                for name, value in ((metric, .6), (metric + "_lower", .4), (metric + "_upper", .7))}}
+            for outcome in OUTCOMES for family in FAMILIES for branch in ("non_windowed", "windowed")
+            for features in MANUSCRIPT_INPUTS
+        ]),
+    }
+    sealed = load_clinical_scores(tmp_path, models)
+    assert sealed.metrics.n_source_operations.eq(4).all()
+    monkeypatch.setattr(tables, "Study", lambda *_: None)
+    monkeypatch.setattr(tables, "verify_baselines", lambda *_: {"predictions_equal": True, "fitting_metadata_equal": True})
+    table_3, table_sources = tables.performance_table(
+        models, artifact_root=tmp_path, manuscript=True, clinical_scores=sealed.metrics,
+    )
+    assert set(table_sources.branch) == {"non_windowed"}
+    for _, outcome in table_3.groupby("Outcome", sort=False):
+        assert outcome.iloc[0].Model == "Clinical score"
+        assert outcome.loc[outcome.Model.eq("Clinical score"), "Brier score"].eq("—").all()
+    word = document("Table 3")
+    assert tables.add_table_display(word, "Table 3", (table_3,), manuscript=True) == 2
+    assert "Adapted SPARK index (9 components) (3/4)" in [cell.text for row in word.tables[0].rows for cell in row.cells]
+    curves = models["metrics"].assign(x=.1, y=.9, score=.6, prevalence=.5, operations=4, patients=4)
+    fig, plotted = discrimination({"roc": curves}, "non_windowed", "roc", manuscript=True, asa_curve=sealed.asa_curves["roc"])
+    pd.testing.assert_frame_equal(plotted.loc[plotted.model_type.eq("clinical_score"), sealed.asa_curves["roc"].columns]
+                                  .reset_index(drop=True), sealed.asa_curves["roc"])
+    assert any("ASA AUC" in text.get_text() for ax in fig.axes for text in ax.texts)
+    fig.canvas.draw()
+    assert fig.bbox.contains(*fig.legends[0].get_window_extent().p0)
+    assert fig.bbox.contains(*fig.legends[0].get_window_extent().p1)
+    plt.close(fig)
+    selected_pr, plotted = discrimination({"pr": curves}, "non_windowed", "pr", manuscript=True)
+    assert not plotted.model_type.eq("clinical_score").any()
+    plt.close(selected_pr)
+    (tmp_path / "scores.csv").write_text("changed score file")
+    with pytest.raises(ValueError, match="Clinical score artifact disagrees"):
+        load_clinical_scores(tmp_path, models)
 
 
 def test_eeg_plot_sources_keep_population_and_calibration_for_constant_risk():

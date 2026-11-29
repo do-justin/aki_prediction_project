@@ -90,6 +90,14 @@ python -B -m reporting.eeg_study --artifact-root "$AKI_ARTIFACT_ROOT" \
 
 This uses the original manuscript display structure with the definitive amplitude-screened results. It writes the two Word and PDF books, standalone displays, plotted data, ablation comparisons, and the display manifest using saved fits and statistics.
 
+To include clinical scores, add `--clinical-score-root` with the completed
+`vitaldb-clinical-comparators-v5` study root and choose a separate
+`--manuscript-output` directory for this layout. Table 3 adds clinical
+scores alongside whole-operation performance, and Figure 3 includes ASA.
+The standalone clinical score results and
+ASA precision–recall figure are in `companion/clinical_scores/` outside the
+selected supplemental book.
+
 Companion fold explanations export in separate processes. The default uses the available CPU allocation and budgets 1 GiB of available RAM per process. Each parallel worker uses one native compute thread. Set `AKI_REPORT_CPU_BUDGET` to lower the limit. To rebuild displays directly from validated saved fits and comparison tables, run the following command with the study paths set above. Use `--fold-workers 1` for a serial export.
 
 ```bash

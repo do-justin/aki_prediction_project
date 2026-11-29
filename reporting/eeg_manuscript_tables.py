@@ -9,6 +9,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from reporting.clinical_comparators import COMPARATORS as CLINICAL_SCORE_LABELS
 from reporting.manuscript_workspace.revise_publication import (
     MODEL_KEY, OUTCOME_KEY, abbreviation_key, add_frame, add_table, heading, note, row,
 )
@@ -20,6 +21,7 @@ from reporting.manuscript_workspace.revision_tables import (
 )
 from reporting.preop_descriptives import _ecg_display, _restrict_to_roster
 from data_preparation.eeg import AMPLITUDE_PROTOCOL, EEG_WAVEFORM, PROTOCOL
+from results_recreation.clinical_comparator_evaluation import OUTCOME_COMPARATORS
 
 
 COHORT_SOURCES = ("aki_pleth_ecg_co2_awp.csv", "aki_preop_processed.csv")
@@ -45,6 +47,16 @@ COHORT_BANDS = (
 )
 AGE_NOTE = "VitalDB ages recorded as >89 are counted as missing numeric age."
 CI_NOTE = "95% patient-cluster intervals are conditional on the saved outer-fold fits."
+CLINICAL_SCORE_GROUP = "Clinical score"
+CLINICAL_SCORE_TABLE_TITLE = "Clinical scores and whole-operation model performance"
+CLINICAL_SCORE_NOTE = (
+    "Clinical score counts show scored/eligible operations (n/N). ASA physical status is preoperative. "
+    "Adapted SPARK uses actual duration at operation end. Numeric Surgical Apgar Score uses operative "
+    "monitoring and case-summary blood loss. Blank estimated blood loss was assigned 0 mL only when recorded "
+    "intraoperative red-cell transfusion was zero. Clinical scores use scorable operations and model estimates "
+    "use the full cohort. See the supplemental clinical benchmark tables for matched comparisons "
+    "and the recorded-blood-loss sensitivity analysis."
+)
 
 
 def _number(series):
@@ -167,12 +179,48 @@ def descriptive_tables(studies, processed: Path, attrition):
     return _primary_characteristics(shared), comparison
 
 
-def performance_table(study, *, artifact_root: Path, manuscript: bool = False):
+def _clinical_metric_display(estimate, lower, upper):
+    if pd.isna(estimate):
+        return "—"
+    if pd.isna(lower) or pd.isna(upper):
+        return f"{estimate:.3f}"
+    return f"{estimate:.3f}\n({lower:.3f}–{upper:.3f})"
+
+
+def performance_table(study, *, artifact_root: Path, manuscript: bool = False,
+                      clinical_scores: pd.DataFrame | None = None):
+    """Build display rows and source metrics from frozen model and optional clinical scores."""
     source = study["metrics"].set_index(["outcome", "model_type", "feature_set", "branch"], verify_integrity=True)
     baseline_study = Study(artifact_root, "main_shared")
     metrics = [key for metric in METRICS for key in (metric, f"{metric}_lower", f"{metric}_upper")]
+    branches = BRANCHES if clinical_scores is None else {"non_windowed": BRANCHES["non_windowed"]}
+    if clinical_scores is not None:
+        expected = {(outcome, score) for outcome, scores in OUTCOME_COMPARATORS.items() for score in scores}
+        clinical = clinical_scores.set_index(["outcome", "comparator"], verify_integrity=True)
+        if (set(clinical.index) != expected or not clinical.model_type.eq("clinical_score").all()
+                or not clinical.cohort_scope.eq("main_shared").all()):
+            raise ValueError("Expected one main-cohort row for each clinical score and applicable outcome")
+        clinical = clinical.rename(columns={
+            "ap": "auprc", "ap_ci_lower": "auprc_lower", "ap_ci_upper": "auprc_upper",
+            "auroc_ci_lower": "auroc_lower", "auroc_ci_upper": "auroc_upper",
+        })
     displayed, full = [], []
     for outcome, outcome_label in OUTCOMES.items():
+        if clinical_scores is not None:
+            for score in OUTCOME_COMPARATORS[outcome]:
+                estimates = clinical.loc[outcome, score]
+                record = {"outcome": outcome, "comparator": score, **estimates.to_dict()}
+                record.update(brier=np.nan, brier_lower=np.nan, brier_upper=np.nan)
+                full.append(record)
+                n, total = estimates[["n_operations", "n_source_operations"]]
+                displayed.append({
+                    "Outcome": outcome_label, "Model": CLINICAL_SCORE_GROUP,
+                    "Input configuration": f"{CLINICAL_SCORE_LABELS[score]} ({int(n):,}/{int(total):,})",
+                    **{METRICS[metric]: _clinical_metric_display(
+                        estimates[metric], estimates[f"{metric}_lower"], estimates[f"{metric}_upper"],
+                    ) for metric in ("auprc", "auroc")},
+                    "Brier score": "—",
+                })
         for family, (family_label, _) in FAMILIES.items():
             baseline = verify_baselines({family: baseline_study}, outcome, family)
             matched = baseline["predictions_equal"] and baseline["fitting_metadata_equal"] and source.loc[
@@ -181,7 +229,7 @@ def performance_table(study, *, artifact_root: Path, manuscript: bool = False):
             if manuscript and not matched:
                 raise ValueError(f"The shared preoperative Table 2 row requires matching fits for {outcome}, {family}")
             for features, input_label in (MANUSCRIPT_INPUTS if manuscript else INPUT_CONFIGURATIONS).items():
-                for branch, branch_label in BRANCHES.items():
+                for branch, branch_label in branches.items():
                     key = (outcome, family, features, branch)
                     scores = source.loc[key]
                     full.append(dict(zip(source.index.names, key, strict=True), **scores.to_dict()))
@@ -281,15 +329,23 @@ def _table_1(doc, frame, *, manuscript):
     return 1
 
 
-def _table_2(doc, frame, *, manuscript):
+def _performance_display(doc, label, frame, *, manuscript):
     count = 0
-    displays = (frame,) if manuscript else (group for _, group in frame.groupby("Outcome", sort=False))
+    has_clinical_scores = label == "Table 3"
+    displays = ((frame,) if manuscript and not has_clinical_scores
+                else (group for _, group in frame.groupby("Outcome", sort=False)))
     for display in displays:
         if count:
-            heading(doc, "Table 2. Performance by input configuration (continued)", page_break=True)
+            title = CLINICAL_SCORE_TABLE_TITLE if has_clinical_scores else "Performance by input configuration"
+            heading(doc, f"{label}. {title} (continued)", page_break=True)
         table = add_table(doc, (.78, .67, 2.40, 1.07, 1.07, 1.07))
         row(table, frame.columns, header=True, compact=True)
-        for _, group in display.groupby(["Outcome", "Model"], sort=False):
+        for (outcome, model), group in display.groupby(["Outcome", "Model"], sort=False):
+            if has_clinical_scores and model == CLINICAL_SCORE_GROUP:
+                row(table, (outcome, CLINICAL_SCORE_GROUP, "", "", ""), band=True, merge=((1, 2),), compact=True)
+                for values in group.itertuples(index=False, name=None):
+                    row(table, ("", "", *values[2:]), font_size=8.5, compact=True)
+                continue
             scores = group[list(METRICS.values())].apply(lambda col: col.str.split("\n").str[0].astype(float))
             best = (scores.AP.max(), scores.AUROC.max(), scores["Brier score"].min())
             for i, values in enumerate(group.itertuples(index=False, name=None)):
@@ -297,6 +353,8 @@ def _table_2(doc, frame, *, manuscript):
                 bold = tuple(3+j for j, (value, top) in enumerate(zip(scores.iloc[i], best, strict=True)) if value == top)
                 row(table, shown, font_size=8.5, compact=True, bold_columns=bold)
         interval_note = "Estimates (95% CIs)." if manuscript else CI_NOTE
+        if has_clinical_scores:
+            interval_note = "Estimates (95% patient-cluster CIs). " + CLINICAL_SCORE_NOTE
         note(doc, interval_note + " Bold marks the highest AP and AUROC and lowest Brier score within each outcome and model. "
              + abbreviation_key(*MODEL_KEY, "AP", "AUROC"))
         count += 1
@@ -392,8 +450,8 @@ def add_table_display(doc, label, frames, *, manuscript: bool = False):
     """Append one numbered display below the caller's title and return the Word table count."""
     if label == "Table 1":
         return _table_1(doc, *frames, manuscript=manuscript)
-    if label == "Table 2":
-        return _table_2(doc, *frames, manuscript=manuscript)
+    if label in ("Table 2", "Table 3"):
+        return _performance_display(doc, label, *frames, manuscript=manuscript)
     if label == "Table S1":
         return _predictors(doc, *frames, manuscript=manuscript)
     if label == "Table S2":
