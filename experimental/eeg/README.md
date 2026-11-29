@@ -119,7 +119,9 @@ whole-operation preoperative and combined models in both cohorts, with AP,
 AUROC, Brier score, mean predicted risk minus observed risk, and paired
 discrimination differences. Intervals use 5,000 patient-cluster draws within
 each subgroup. The export includes denominators and counts of unavailable
-subgroup values.
+subgroup values. The numeric-age rule treats source ages masked as `>89` as
+unavailable. Empty or single-class subgroups retain their counts and report
+only the metrics that can be estimated.
 
 Companion fold explanations export in separate processes. The default uses the available CPU allocation and budgets 1 GiB of available RAM per process. Each parallel worker uses one native compute thread. Set `AKI_REPORT_CPU_BUDGET` to lower the limit. To rebuild displays directly from validated saved fits and comparison tables, run the following command with the study paths set above. Use `--fold-workers 1` for a serial export.
 

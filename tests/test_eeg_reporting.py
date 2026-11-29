@@ -390,6 +390,48 @@ def test_eeg_descriptor_table_uses_frozen_extractor_definitions():
     assert current.attrs["pycatch22_version"] == installed
 
 
+@pytest.mark.parametrize("group, operations", [("Female", 2), ("Male", 0)])
+def test_subgroup_report_keeps_counts_when_discrimination_is_undefined(monkeypatch, group, operations):
+    from reporting import eeg_subgroup_performance as subgroup
+
+    monkeypatch.setattr(subgroup, "BOOTSTRAP_REPLICATES", 4)
+    cases = pd.DataFrame({"subjectid": [1, 2], "y_true": [0, 0], "sex": ["Female", "Female"]})
+    risks = {(family, feature): np.array([.2, .4]) for family in subgroup.FAMILIES for feature in subgroup.FEATURES}
+    rows = pd.DataFrame(subgroup._group("main_shared", "any_aki", cases, risks, "sex", group))
+
+    assert rows.n_operations.eq(operations).all() and rows.n_events.eq(0).all()
+    discrimination = rows.loc[rows.metric.isin(["ap", "auroc"])]
+    assert discrimination[["estimate", "ci_lower", "ci_upper"]].isna().all().all()
+    brier = rows.loc[rows.metric.eq("brier"), "estimate"].to_numpy()
+    if operations:
+        np.testing.assert_allclose(brier, .1)
+    else:
+        assert np.isnan(brier).all()
+
+
+def test_standalone_subgroup_uses_verified_reused_prediction_path(tmp_path, monkeypatch):
+    from data_preparation.artifact_metadata import file_sha256
+    from reporting import eeg_subgroup_performance as subgroup
+
+    monkeypatch.setattr(subgroup, "FAMILIES", ("ebm",))
+    monkeypatch.setattr(subgroup, "FEATURES", ("preop_only",))
+    reuse = tmp_path / "reused-fit"
+    manifest = tmp_path / "run_manifest.json"
+    manifest.write_text(json.dumps({"configurations": [{
+        "model_type": "ebm", "outcome": "any_aki", "branch": "non_windowed",
+        "feature_set": "preop_only", "artifact_path": str(reuse),
+    }]}))
+    path = reuse / "predictions/test.csv"
+    source = {"run_manifest": str(manifest), "run_manifest_sha256": file_sha256(manifest),
+              "predictions": {str(path): "sealed-hash"}}
+    monkeypatch.setattr(subgroup, "_load_predictions", lambda path, strict: path)
+    monkeypatch.setattr(subgroup, "_prediction_content_hash", lambda path: "sealed-hash")
+    assert subgroup._outcome_predictions(source, "any_aki")[("ebm", "preop_only")] == path
+    source["predictions"][str(path)] = "changed"
+    with pytest.raises(ValueError, match="Predictions changed"):
+        subgroup._outcome_predictions(source, "any_aki")
+
+
 def test_eeg_assembles_numbered_word_and_pdf_proofs(tmp_path, monkeypatch):
     import shutil
     import subprocess

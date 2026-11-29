@@ -32,7 +32,7 @@ from model_creation.split_plan import merged_branch_path
 from reporting import publication_style as style
 from reporting.cohort_flow import CohortStage
 from reporting.display_dictionary import load_display_dictionary
-from reporting.eeg_clinical_scores import load_clinical_comparison_tables, load_clinical_scores
+from reporting.eeg_clinical_scores import load_clinical_scores
 from reporting.eeg_explanations import NUMERIC_FOLD_FILES
 from reporting.eeg_manuscript_data import write_supplementary_data
 from reporting.eeg_manuscript_figures import (
@@ -723,8 +723,8 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         clinical_source = _within(processed / CLINICAL_FLOW_SOURCE, processed)
     raw = get_raw_dir(Path(__file__).resolve().parents[1])
     table_1, table_s2 = descriptive_tables(studies, processed, attrition)
-    clinical = load_clinical_scores(clinical_score_root, shared) if clinical_score_root is not None else None
-    benchmarks = load_clinical_comparison_tables(clinical_score_root, studies, clinical.source) if clinical else None
+    clinical = (load_clinical_scores(clinical_score_root, shared, broader_icu=studies["icu_waveform_sensitivity"])
+                if clinical_score_root is not None else None)
     table_2, performance = performance_table(
         shared, artifact_root=artifact_root, manuscript=manuscript,
         clinical_scores=clinical.metrics if clinical is not None else None,
@@ -744,7 +744,9 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         out = Path(work)
         if manuscript:
             subgroups = manuscript_subgroup_performance(studies, processed / COHORT_SOURCES[0])
-            supplement_data = write_supplementary_data(out, studies, attrition, benchmarks, subgroups=subgroups)
+            supplement_data = write_supplementary_data(
+                out, studies, attrition, clinical.benchmark_tables if clinical is not None else None, subgroups=subgroups,
+            )
         for label, frames in tables.items():
             for index, frame in enumerate(frames):
                 suffix = f"_{index + 1}" if len(frames) > 1 else ""

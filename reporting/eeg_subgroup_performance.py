@@ -43,10 +43,17 @@ def _outcome_predictions(sources, outcome):
     manifest = Path(sources["run_manifest"])
     if file_sha256(manifest) != sources["run_manifest_sha256"]:
         raise ValueError(f"Run manifest changed since the verified manuscript export: {manifest}")
+    configurations = {
+        (row["model_type"], row["feature_set"]): row
+        for row in json.loads(manifest.read_text())["configurations"]
+        if row["outcome"] == outcome and row["branch"] == "non_windowed"
+    }
     selected = {}
     for family in FAMILIES:
         for feature in FEATURES:
-            path = (manifest.parent / "models" / family / outcome / "non_windowed" / feature / "predictions/test.csv").resolve()
+            config = configurations[family, feature]
+            default = manifest.parent / "models" / family / outcome / "non_windowed" / feature
+            path = (Path(config.get("artifact_path") or default) / "predictions/test.csv").resolve()
             predictions = _load_predictions(path, strict=True)
             if _prediction_content_hash(predictions) != sources["predictions"].get(str(path)):
                 raise ValueError(f"Predictions changed since the verified manuscript export: {path}")
@@ -84,29 +91,34 @@ def _group(scope, outcome, cases, risks, variable, group):
     selected = cases[variable].eq(group).to_numpy()
     frame = cases.loc[selected].reset_index(drop=True)
     labels = frame.y_true.to_numpy(dtype=int)
-    if not len(frame) or not 0 < labels.sum() < len(labels):
-        raise ValueError(f"Both outcome classes are required for {scope}/{outcome}/{variable}/{group}.")
     excluded = cases[variable].isna()
     context = {
         "cohort_scope": scope, "outcome": outcome, "branch": "non_windowed",
         "subgroup_variable": variable, "subgroup": group, "n_operations": len(frame),
-        "n_patients": frame.subjectid.nunique(), "n_events": labels.sum(), "prevalence": labels.mean(),
+        "n_patients": frame.subjectid.nunique(), "n_events": labels.sum(),
+        "prevalence": labels.mean() if len(labels) else np.nan,
         "n_unknown_subgroup_operations": excluded.sum(), "n_unknown_subgroup_events": cases.loc[excluded, "y_true"].sum(),
         "confidence_level": .95, "bootstrap_replicates": BOOTSTRAP_REPLICATES, "bootstrap_seed": SEED,
     }
     keys = list(risks)
     probability = np.column_stack([risks[key][selected] for key in keys])
-    draws = _generate_bootstrap_indices(frame, BOOTSTRAP_REPLICATES, stratified=False, seed=SEED)
     errors = probability - labels[:, None]
-    intervals = np.concatenate((_bootstrap_rank_metrics(labels, list(probability.T), draws),
-                                _probability_draws(errors, draws)), axis=2)
+    if len(labels):
+        draws = _generate_bootstrap_indices(frame, BOOTSTRAP_REPLICATES, stratified=False, seed=SEED)
+        intervals = np.concatenate((_bootstrap_rank_metrics(labels, list(probability.T), draws),
+                                    _probability_draws(errors, draws)), axis=2)
+    else:
+        intervals = np.empty((len(keys), 0, len(METRICS)))
     points = {}
     rows = []
     for index, (family, feature) in enumerate(keys):
-        metrics = _point_rank_metrics(labels, probability[:, index]) | {
-            "brier": (errors[:, index] ** 2).mean(),
-            "mean_predicted_minus_observed": errors[:, index].mean(),
-        }
+        metrics = (
+            _point_rank_metrics(labels, probability[:, index]) | {
+                "brier": (errors[:, index] ** 2).mean(),
+                "mean_predicted_minus_observed": errors[:, index].mean(),
+            }
+            if len(labels) else dict.fromkeys(METRICS, np.nan)
+        )
         points[family, feature] = metrics
         for j, metric in enumerate(METRICS):
             rows.append(_estimate(context, family, feature, "performance", metric, metrics[metric], intervals[index, :, j]))
@@ -121,7 +133,10 @@ def _group(scope, outcome, cases, risks, variable, group):
 
 
 def _estimate(context, family, feature, kind, metric, point, draws):
-    low, high, valid = _bootstrap_interval(draws, BOOTSTRAP_REPLICATES, label=f"{family}/{feature}/{metric}")
+    low, high, valid = _bootstrap_interval(
+        draws, BOOTSTRAP_REPLICATES, label=f"{family}/{feature}/{metric}",
+        warn_missing=0 < context["n_events"] < context["n_operations"],
+    )
     return context | {"model_type": family, "feature_set": feature, "estimate_type": kind, "metric": metric,
                       "estimate": point, "ci_lower": low, "ci_upper": high, "bootstrap_valid": valid}
 

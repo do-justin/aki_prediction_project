@@ -85,7 +85,14 @@ reading supports historical artifacts but does not certify them as definitive.
 The opt-in [clinical comparator protocol](results_recreation/clinical_comparators.md)
 uses the native five-waveform study's confirmed roster and validated outer-test
 predictions. It writes a separate study's audit, scores and matched performance
-tables.
+tables. The [EEG manuscript exporter](experimental/eeg/README.md) reads the
+completed evaluation and uses those results for Table 2, Figure 3, and the
+supplementary comparison CSV.
+
+The retired SIM-AKI procedure mapper and tests are retained at Git tag
+`vitaldb-clinical-comparators-sim-aki-v2`. The completed v5 audit pins the
+entire shared scorer by checksum, including its historical SIM-AKI functions.
+Keep that file intact to replay the frozen v5 scores.
 
 ## Study reporting exports
 

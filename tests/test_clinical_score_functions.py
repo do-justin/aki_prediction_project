@@ -1,10 +1,8 @@
-from math import exp, inf, nan, nextafter
+from math import inf, nan
 from types import SimpleNamespace
 
-import pandas as pd
 import pytest
 
-from data_preparation.step_03_preop_prep import add_derived_preop_features
 from data_preparation.vitaldb_native import VitalDBSourceError
 from results_recreation import clinical_score_functions as scores
 
@@ -26,130 +24,6 @@ def test_asa_does_not_impute_invalid_classes(raw):
 @pytest.mark.parametrize("raw", [5, "VI"])
 def test_asa_v_vi_are_ineligible(raw):
     assert scores.asa_score(raw)["status"] == "ineligible"
-
-
-@pytest.fixture
-def clinical():
-    return {
-        "age": 65, "sex": "M", "asa": 3, "preop_dm": 1, "emop": 1,
-        "preop_cr": 1.6, "preop_hb": 10, "preop_alb": 3.0, "intraop_rbc": 2,
-        "opstart": 17, "opend": 14417,
-    }
-
-
-@pytest.fixture
-def procedure():
-    return {"cancer_surgery": True, "major_abdominal_surgery": True, "major_noncardiac": True}
-
-
-def test_sim_aki_uses_published_logits_and_three_class_normalization(clinical, procedure):
-    result = scores.sim_aki_score(clinical, procedure)
-    assert result["status"] == "available"
-    assert result["operation_hours"] == 4
-    assert result["egfr_45_to_60"] and not result["egfr_30_to_45"]
-    assert result["pi1"] == pytest.approx(0.640, abs=1e-12)
-    assert result["pi2"] == pytest.approx(-0.622, abs=1e-12)
-    denominator = 1 + exp(0.640) + exp(-0.622)
-    assert result["p_no_aki"] == pytest.approx(1 / denominator)
-    assert result["p_aki_stage_1"] == pytest.approx(exp(0.640) / denominator)
-    assert result["p_aki_stage_2_3"] == pytest.approx(exp(-0.622) / denominator)
-    assert result["score"] == pytest.approx(1 - 1 / denominator)
-    assert result["risk_score"] == result["score"]
-    assert result["positive"] is True
-    assert result["known_dialysis"] is None
-
-
-def test_sim_aki_female_reference_coefficients_and_zero_rbc(clinical):
-    clinical.update(age=50, sex="F", asa=2, preop_dm=0, emop=0, preop_cr=0.8,
-                    preop_hb=12, preop_alb=3.5, intraop_rbc=0, opend=3617)
-    result = scores.sim_aki_score(clinical, {
-        "cancer_surgery": False, "major_abdominal_surgery": False, "major_noncardiac": True,
-    })
-    assert result["status"] == "available"
-    assert result["pi1"] == pytest.approx(-5.607, abs=1e-12)
-    assert result["pi2"] == pytest.approx(-7.280, abs=1e-12)
-    assert result["anemia"] is result["hypoalbuminemia"] is result["rbc_transfusion"] is False
-    assert result["risk_class"] == "low"
-    assert result["positive"] is False
-
-
-@pytest.mark.parametrize("sex", ["M", "F"])
-def test_sim_aki_egfr_proxy_matches_preprocessing(clinical, procedure, sex):
-    row = dict(clinical, sex=sex)
-    production = add_derived_preop_features(pd.DataFrame([dict(row, adm=0)]))
-    result = scores.sim_aki_score(row, procedure)
-    assert result["egfr_ml_min_1_73m2"] == pytest.approx(production["preop_egfr_ckdepi_2021"].iloc[0])
-
-
-@pytest.mark.parametrize(
-    ("egfr", "status", "low_band", "middle_band"),
-    [
-        (nextafter(30, -inf), "ineligible", False, False),
-        (30, "available", True, False),
-        (nextafter(45, -inf), "available", True, False),
-        (45, "available", False, True),
-        (nextafter(60, -inf), "available", False, True),
-        (60, "available", False, False),
-    ],
-)
-def test_sim_aki_exclusive_egfr_bins(monkeypatch, clinical, procedure, egfr, status, low_band, middle_band):
-    monkeypatch.setattr(scores, "_egfr_ckdepi_2021", lambda *_: egfr)
-    result = scores.sim_aki_score(clinical, procedure)
-    assert result["status"] == status
-    assert result["egfr_30_to_45"] is low_band
-    assert result["egfr_45_to_60"] is middle_band
-
-
-@pytest.mark.parametrize(
-    ("overrides", "field", "value"),
-    [
-        ({"preop_hb": 13}, "anemia", False),
-        ({"preop_hb": nextafter(13, -inf)}, "anemia", True),
-        ({"preop_alb": 3.5}, "hypoalbuminemia", False),
-        ({"preop_alb": nextafter(3.5, -inf)}, "hypoalbuminemia", True),
-        ({"intraop_rbc": 0}, "rbc_transfusion", False),
-        ({"intraop_rbc": 0.5}, "rbc_transfusion", True),
-    ],
-)
-def test_sim_aki_numeric_predictor_boundaries(clinical, procedure, overrides, field, value):
-    assert scores.sim_aki_score(clinical | overrides, procedure)[field] is value
-
-
-@pytest.mark.parametrize(
-    ("fields", "mapping", "status", "reason"),
-    [
-        ({"preop_cr": 2}, {}, "ineligible", "creatinine_at_least_2"),
-        ({"age": 17}, {}, "ineligible", "age_under_18"),
-        ({"intraop_rbc": None}, {}, "missing", "rbc_transfusion_missing_or_invalid"),
-        ({"intraop_rbc": -1}, {}, "missing", "rbc_transfusion_missing_or_invalid"),
-        ({"emop": 2}, {}, "missing", "emergency_missing_or_invalid"),
-        ({"sex": "Unknown"}, {}, "missing", "male_missing_or_invalid"),
-        ({"opend": 17}, {}, "missing", "operation_hours_missing_or_invalid"),
-        ({}, {"major_noncardiac": None}, "missing", "major_noncardiac_unknown"),
-        ({}, {"cancer_surgery": None}, "missing", "cancer_surgery_missing_or_invalid"),
-        ({}, {"major_noncardiac": False}, "ineligible", "noneligible_procedure"),
-        ({}, {"nephrectomy": True}, "ineligible", "nephrectomy"),
-        ({}, {"kidney_transplant": True}, "ineligible", "kidney_transplant"),
-        ({}, {"known_dialysis": True}, "ineligible", "known_baseline_dialysis"),
-    ],
-)
-def test_sim_aki_unavailable_reason_codes(clinical, procedure, fields, mapping, status, reason):
-    result = scores.sim_aki_score(clinical | fields, procedure | mapping)
-    assert result["status"] == status
-    assert reason in result["reasons"]
-    assert result["score"] is result["positive"] is None
-
-
-def test_sim_aki_extreme_logits_and_risk_boundaries():
-    probabilities = scores.sim_aki_probabilities(1000, 999)
-    assert sum(probabilities) == pytest.approx(1)
-    assert probabilities[0] == 0
-    assert probabilities[1] == pytest.approx(1 / (1 + exp(-1)))
-    assert scores.sim_aki_probabilities(-1000, -999) == (1, 0, 0)
-    assert scores.sim_aki_risk_class(nextafter(0.02, -inf)) == "low"
-    assert scores.sim_aki_risk_class(0.02) == "moderate"
-    assert scores.sim_aki_risk_class(nextafter(0.10, -inf)) == "moderate"
-    assert scores.sim_aki_risk_class(0.10) == "high"
 
 
 @pytest.mark.parametrize(("value", "points"), [(0, 3), (100, 3), (100.1, 2), (600, 2), (600.1, 1), (1000, 1), (1000.1, 0)])

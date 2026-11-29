@@ -20,6 +20,7 @@ class ClinicalScoreDisplays:
     asa_curves: dict[str, pd.DataFrame]
     supplement: Path
     source: dict
+    benchmark_tables: dict[str, tuple[pd.DataFrame, ...]]
 
 
 def _verified_file(root: Path, name: str, digest: str) -> Path:
@@ -47,20 +48,28 @@ def _asa_curve_rows(matched, outcome, risk, truth, row, score_sha):
     }
 
 
-def load_clinical_scores(root: Path, shared: dict) -> ClinicalScoreDisplays:
-    """Validate the score rows and ASA curve inputs against the selected EEG fit."""
+def _validate_study(evaluation, scope, study, *, verify_inventory=False):
+    evaluated = evaluation["scopes"][scope]
+    roster = study["manifest"]["branch_rosters"]["non_windowed"]
+    expected = {"run_manifest_sha256": file_sha256(study["manifest_path"]),
+                "selected_case_hash": roster["selected_case_hash"]}
+    if verify_inventory:
+        expected["comparison_inventory_sha256"] = file_sha256(study["tables"] / "comparison_inventory.json")
+    if evaluated.get("status") != "evaluated" or any(
+        evaluated["source"].get(key) != value for key, value in expected.items()
+    ):
+        raise ValueError(f"Clinical scores require the evaluated cohort of the selected EEG study: {scope}")
+
+
+def load_clinical_scores(root: Path, shared: dict, *, broader_icu: dict | None = None) -> ClinicalScoreDisplays:
+    """Load the sealed benchmark data once for the requested manuscript displays."""
     root = root.resolve()
     manifest_path = root / "evaluation_manifest.json"
     manifest_bytes = manifest_path.read_bytes()
     evaluation = json.loads(manifest_bytes)
-    scope = evaluation["scopes"]["main_shared"]
-    roster = shared["manifest"]["branch_rosters"]["non_windowed"]
-    if (
-        scope.get("status") != "evaluated"
-        or scope["source"]["run_manifest_sha256"] != file_sha256(shared["manifest_path"])
-        or scope["source"]["selected_case_hash"] != roster["selected_case_hash"]
-    ):
-        raise ValueError("Clinical scores require the evaluated shared cohort of the selected EEG study")
+    _validate_study(evaluation, "main_shared", shared, verify_inventory=broader_icu is not None)
+    if broader_icu is not None:
+        _validate_study(evaluation, "icu_waveform_sensitivity", broader_icu, verify_inventory=True)
 
     hashes = evaluation["artifacts"]
     csv_path = _verified_file(root, "metrics.csv", hashes["metrics.csv"])
@@ -68,10 +77,10 @@ def load_clinical_scores(root: Path, shared: dict) -> ClinicalScoreDisplays:
     supplement = _verified_file(root, suffix, hashes[suffix])
     score_sha = evaluation["scores_sha256"]
     score_path = _verified_file(root, "scores.csv", score_sha)
-    metrics = pd.read_csv(csv_path, float_precision="round_trip")
-    metrics = metrics.loc[
-        metrics.cohort_scope.eq("main_shared") & metrics.model_type.eq("clinical_score")
-        & metrics.branch.eq("non_windowed")
+    all_metrics = pd.read_csv(csv_path, float_precision="round_trip")
+    metrics = all_metrics.loc[
+        all_metrics.cohort_scope.eq("main_shared") & all_metrics.model_type.eq("clinical_score")
+        & all_metrics.branch.eq("non_windowed")
     ].set_index(["outcome", "comparator"], verify_integrity=True)
     expected = {(outcome, score) for outcome, scores in OUTCOME_COMPARATORS.items() for score in scores}
     if set(metrics.index) != expected:
@@ -117,30 +126,17 @@ def load_clinical_scores(root: Path, shared: dict) -> ClinicalScoreDisplays:
                                 for kind in ("roc", "pr")}, supplement,
         {"evaluation_manifest": str(manifest_path), "evaluation_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
          "metrics_sha256": hashes["metrics.csv"], "scores_sha256": score_sha, "supplement_sha256": hashes[suffix]},
+        _load_benchmark_tables(root, hashes, all_metrics) if broader_icu is not None else {},
     )
 
 
-def load_clinical_comparison_tables(root: Path, studies, source):
-    """Read the aggregate benchmark results bound to both selected EEG cohorts."""
-    root = root.resolve()
-    path = _verified_file(root, "evaluation_manifest.json", source["evaluation_manifest_sha256"])
-    manifest = json.loads(path.read_text())
-    for scope, study in studies.items():
-        evaluation = manifest["scopes"][scope]
-        saved = evaluation["source"]
-        roster = study["manifest"]["branch_rosters"]["non_windowed"]
-        if (evaluation["status"] != "evaluated"
-                or saved["run_manifest_sha256"] != file_sha256(study["manifest_path"])
-                or saved["comparison_inventory_sha256"] != file_sha256(study["tables"] / "comparison_inventory.json")
-                or saved["selected_case_hash"] != roster["selected_case_hash"]):
-            raise ValueError(f"Clinical benchmark sources disagree with the selected EEG study: {scope}")
-
+def _load_benchmark_tables(root, hashes, all_metrics):
     results = {}
     for analysis, prefix in (("clinical_matched", ""), ("sas_recorded_ebl", "sas_recorded_ebl_")):
         names = tuple(prefix + suffix for suffix in ("metrics.csv", "paired_comparisons.csv", "matched_coverage.csv"))
-        hashes = manifest["artifacts"]
         if prefix and not any(name in hashes for name in names):
             continue
-        results[analysis] = tuple(pd.read_csv(_verified_file(root, name, hashes[name]), float_precision="round_trip")
+        results[analysis] = tuple(all_metrics if name == "metrics.csv" else
+                                  pd.read_csv(_verified_file(root, name, hashes[name]), float_precision="round_trip")
                                   for name in names)
     return results
