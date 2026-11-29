@@ -76,6 +76,50 @@ def test_pending_scopes_write_only_status_manifest(tmp_path, monkeypatch):
     assert not (tmp_path / "metrics.csv").exists()
 
 
+def test_evaluation_writes_and_hashes_recorded_ebl_sensitivity(tmp_path, monkeypatch):
+    score_path = tmp_path / "scores.csv"
+    pd.DataFrame([command._score_row(
+        _operation(), "sas", command.scores.sas_score(120, [(0, 60), (1, 60)], [(0, 60), (1, 60)], (), 0, 300),
+    )]).to_csv(score_path, index=False)
+    (tmp_path / "score_manifest.json").write_text(json.dumps({
+        "complete": True, "protocol_sha256": "frozen", "scores_sha256": file_sha256(score_path),
+    }))
+    hashes = {"roster": "roster_hash", "confirmation": "confirm_hash", "preflight": "preflight_hash"}
+    inputs = command.BlindedInputs(None, None, {
+        "scope_roster_hashes": {scope: scope for scope in command.SCOPES},
+        "vitaldb_inventory_sha256": "native_hash", "study_input_hashes": hashes,
+    })
+    calls = []
+
+    def load(_, scope):
+        return scope, {
+            "selected_case_hash": scope, "native_inventory_sha256": "native_hash",
+            "case_audit_sha256": hashes["roster"], "cohort_confirmation_sha256": hashes["confirmation"],
+            "split_preflight_sha256": hashes["preflight"],
+        }
+
+    def evaluate(scope, rows, predictions, *, recorded_ebl_only=False):
+        assert scope == predictions
+        assert rows["caseid"].tolist() == [1]
+        calls.append((scope, recorded_ebl_only))
+        return tuple(pd.DataFrame({"scope": [scope], "recorded_ebl_only": [recorded_ebl_only]}) for _ in range(3))
+
+    monkeypatch.setattr(evaluation, "load_scope_predictions", load)
+    monkeypatch.setattr(evaluation, "evaluate_scope", evaluate)
+    monkeypatch.setattr("reporting.clinical_comparators.write_supplement", lambda _: ())
+    monkeypatch.setattr(command, "_provenance", lambda argv: {"argv": argv})
+    assert command._evaluate(inputs, tmp_path, "frozen", tmp_path, ["evaluate"])
+    assert calls == [(scope, only) for scope in command.SCOPES for only in (False, True)]
+    manifest = json.loads((tmp_path / "evaluation_manifest.json").read_text())
+    for name in ("metrics.csv", "paired_comparisons.csv", "matched_coverage.csv"):
+        primary = tmp_path / name
+        sensitivity = tmp_path / ("sas_recorded_ebl_" + name)
+        assert manifest["artifacts"][primary.name] == file_sha256(primary)
+        assert manifest["artifacts"][sensitivity.name] == file_sha256(sensitivity)
+        assert pd.read_csv(primary)["recorded_ebl_only"].eq(False).all()
+        assert pd.read_csv(sensitivity)["recorded_ebl_only"].eq(True).all()
+
+
 def test_supplement_renders_matched_and_unavailable_panels(tmp_path):
     panel = {"cohort_scope": "main_shared", "outcome": "any_aki", "comparator": "asa"}
     statistic = {
@@ -114,7 +158,7 @@ def _operation(**changes):
         "caseid": 1, "subjectid": 2, "in_main_shared": True, "in_icu_waveform_sensitivity": True,
         "age": 40, "sex": "F", "asa": 3, "opstart": 240, "opend": 7440,
         "emop": 0, "preop_dm": 0, "preop_cr": .7, "preop_hb": 12,
-        "preop_alb": 3.5, "preop_na": 135, "intraop_ebl": 120,
+        "preop_alb": 3.5, "preop_na": 135, "intraop_ebl": 120, "intraop_rbc": 0,
         "department": "General surgery",
         **changes,
     }
@@ -164,3 +208,30 @@ def test_feasibility_distinguishes_missing_predictors_from_undefined_scores():
 
 def test_spark_command_inputs_exclude_indication_annotation_fields():
     assert {"dx", "opname", "optype", "approach"}.isdisjoint(command.RAW_COLUMNS)
+
+
+def test_sas_audit_and_artifacts_distinguish_recorded_and_imputed_zero():
+    cases = [
+        _operation(intraop_ebl="0", intraop_rbc=2),
+        _operation(caseid=2, intraop_ebl="", intraop_rbc=0),
+        _operation(caseid=3, intraop_ebl="", intraop_rbc=1),
+        _operation(caseid=4, intraop_ebl="", intraop_rbc=None),
+    ]
+    assert "intraop_rbc" in command.RAW_COLUMNS
+    assert command._sas_ebl_feasibility(cases) == {
+        "recorded_valid": 1, "imputed_zero": 1, "unavailable": 2,
+        "available_fraction_before_waveform_qc": .5,
+    }
+    rows = []
+    for case in cases:
+        score = command.scores.sas_score(
+            case["intraop_ebl"], [(0, 60), (1, 60)], [(0, 60), (1, 60)], (), 0, 300,
+            rbc_units=case["intraop_rbc"],
+        )
+        rows.append(command._score_row(case, "sas", score))
+    recorded, imputed, *_ = (json.loads(row["components_json"]) for row in rows)
+    assert recorded["ebl_ml"] == recorded["ebl_used_ml"] == 0
+    assert recorded["ebl_imputed"] is False
+    assert imputed["ebl_ml"] is None and imputed["ebl_used_ml"] == 0
+    assert imputed["ebl_imputed"] is True
+    assert command._score_coverage(rows, "sas")["available_case_ebl"] == {"recorded": 1, "imputed_zero": 1}

@@ -114,6 +114,91 @@ def test_matched_metrics_patient_draws_and_fixed_thresholds(study_inputs):
         pd.testing.assert_frame_equal(actual, expected)
 
 
+@pytest.fixture
+def sas_ebl_inputs(study_inputs):
+    scope, scores, predictions = study_inputs
+    observed = {1: (0, 1), 2: (100, 0), 4: (250, 1)}
+    available = scores.comparator.eq("sas") & scores.status.eq("available")
+    for row in scores.loc[available].itertuples():
+        raw, rbc = observed.get(row.caseid, (None, 0))
+        scores.loc[row.Index, "components_json"] = json.dumps({
+            "ebl_imputed": raw is None,
+            "ebl_ml": raw,
+            "ebl_used_ml": 0 if raw is None else raw,
+            "rbc_units": rbc,
+        })
+    return scope, scores, predictions
+
+
+@pytest.mark.parametrize("scope", ["main_shared", "icu_waveform_sensitivity"])
+def test_recorded_ebl_keeps_matched_rows_and_operating_points(sas_ebl_inputs, scope):
+    primary_scope, scores, predictions = sas_ebl_inputs
+    if scope != primary_scope:
+        scores = scores.loc[scores.comparator.ne("spark")].copy()
+        predictions = {
+            key: replace(prediction, cohort_scope=scope)
+            for key, prediction in predictions.items()
+            if key[1] == "icu_admission"
+        }
+    original = scores.copy(deep=True)
+    main_metrics, _, main_coverage = evaluate_scope(scope, scores, predictions, n_bootstrap=20)
+    metrics, deltas, coverage = evaluate_scope(scope, scores, predictions, recorded_ebl_only=True, n_bootstrap=20)
+
+    pd.testing.assert_frame_equal(scores, original)
+    expected_outcomes = {"any_aki", "icu_admission"} if scope == primary_scope else {"icu_admission"}
+    assert set(coverage.outcome) == expected_outcomes
+    assert set(coverage.comparator) == {"sas"}
+    assert main_coverage.loc[main_coverage.comparator.eq("sas"), "n_operations"].eq(5).all()
+    assert coverage.n_operations.eq(3).all()
+    assert coverage.n_source_operations.eq(6).all()
+    assert coverage.n_patients.eq(2).all()
+    assert coverage.n_events.eq(2).all()
+    assert coverage.excluded_statuses.map(json.loads).tolist() == [{"excluded": 2, "missing": 1}] * len(coverage)
+    assert coverage.excluded_reasons.map(json.loads).tolist() == [
+        {"ebl_imputed": 2, "invalid_x": 1, "missing_y": 1}
+    ] * len(coverage)
+    for outcome, rows in metrics.groupby("outcome"):
+        ref = predictions[next(key for key in predictions if key[1] == outcome)].df.set_index("caseid")
+        observed = ref.loc[[1, 2, 4]]
+        expected_ap = average_precision_score(observed.y_true, observed.y_prob_calibrated)
+        clinical = rows.loc[rows.model_type.eq("clinical_score")].iloc[0]
+        ml = rows.loc[rows.model_type.ne("clinical_score")]
+        assert clinical.threshold == (4 if outcome == "any_aki" else 7)
+        np.testing.assert_allclose(ml.ap, expected_ap)
+        assert ml.n_operations.eq(3).all()
+        assert rows.bootstrap_draw_sha256.nunique() == 1
+        paired = deltas[(deltas.outcome == outcome) & deltas.metric.eq("ap")]
+        np.testing.assert_allclose(paired.delta, expected_ap - clinical.ap)
+        assert paired.bootstrap_draw_sha256.eq(clinical.bootstrap_draw_sha256).all()
+        main = main_metrics[
+            (main_metrics.outcome == outcome) & main_metrics.comparator.eq("sas")
+            & main_metrics.model_type.eq("clinical_score")
+        ].iloc[0]
+        assert clinical.matched_case_hash != main.matched_case_hash
+
+
+def test_recorded_ebl_can_exclude_all_primary_sas_operations(sas_ebl_inputs):
+    scope, scores, predictions = sas_ebl_inputs
+    scores.loc[scores.comparator.eq("sas") & scores.status.eq("available"), "components_json"] = json.dumps({
+        "ebl_imputed": True, "ebl_ml": None, "ebl_used_ml": 0, "rbc_units": 0,
+    })
+    metrics, deltas, coverage = evaluate_scope(scope, scores, predictions, recorded_ebl_only=True, n_bootstrap=4)
+    assert metrics.empty
+    assert deltas.empty
+    assert coverage.status.tolist() == ["unavailable", "unavailable"]
+    assert coverage.n_operations.eq(0).all()
+
+
+def test_recorded_ebl_rejects_inconsistent_imputation_provenance(sas_ebl_inputs):
+    scope, scores, predictions = sas_ebl_inputs
+    row = scores.comparator.eq("sas") & scores.caseid.eq(3)
+    scores.loc[row, "components_json"] = json.dumps({
+        "ebl_imputed": True, "ebl_ml": None, "ebl_used_ml": 0, "rbc_units": 1,
+    })
+    with pytest.raises(ValueError, match="Inconsistent EBL provenance for SAS case 3"):
+        evaluate_scope(scope, scores, predictions, recorded_ebl_only=True, n_bootstrap=4)
+
+
 def test_bootstrap_rank_matches_sklearn_with_ties_and_cluster_multiplicities():
     truth = np.array([1, 0, 0, 1, 0])
     risk = np.array([0.7, 0.7, 0.1, 0.7, 0.4])

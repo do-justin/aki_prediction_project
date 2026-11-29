@@ -1,4 +1,4 @@
-# VitalDB clinical comparator protocol v4
+# VitalDB clinical comparator protocol v5
 
 This supplemental analysis benchmarks established clinical instruments against
 saved five-waveform model predictions. The whole-operation comparisons use the
@@ -9,7 +9,7 @@ the labels, scopes and nested validation.
 | Comparator | Outcomes | Discrimination and fixed operating points |
 | --- | --- | --- |
 | ASA physical status | Any AKI and ICU admission | Recorded preoperative ASA I–IV as an ordinal score. Positive at ASA ≥III for both outcomes. |
-| Numeric Surgical Apgar Score | Any AKI and ICU admission | The same operation-level score supplies `10 − SAS` for both discrimination analyses. The AKI cutoff is SAS ≤4. The ICU cutoff is SAS ≤7. |
+| Numeric Surgical Apgar Score | Any AKI and ICU admission | The same operation-level score supplies `10 − SAS` for both discrimination analyses. The AKI cutoff is SAS ≤4. The ICU cutoff is SAS ≤7. The principal comparisons include eligible zero-EBL imputations. A recorded-EBL-only sensitivity repeats the matched comparisons. |
 | Adapted SPARK index (9 components) | Any AKI | Raw sum of the nine observed components at operation completion. Positive at ≥40 points. |
 
 SIM-AKI was retired from the manuscript registry based on its outcome-blinded
@@ -84,9 +84,38 @@ the coverage denominator. Recorded department is used for coverage reporting.
 Use the recorded ASA class I–IV and keep emergency status separate. Missing
 or invalid class remains unavailable.
 
-For SAS, use recorded EBL in mL, retaining documented zero and excluding
-missing, negative and nonfinite amounts. Use the verified native
-`Solar8000/HR`, `Solar8000/ART_MBP` and `Solar8000/NIBP_MBP` observations
+For the principal SAS analyses, use valid recorded estimated blood loss
+(EBL), including documented zeros, regardless of transfusion status. When
+EBL is blank, use 0 mL for scoring only if the intraoperative red-cell
+transfusion field records zero units. Leave SAS unavailable when blank EBL
+accompanies a transfusion or unknown transfusion status, or when recorded EBL
+is invalid. Transfusion volume cannot recover EBL because transfusion also
+depends on baseline anemia and physiological status.
+
+Wanderer et al. benchmarked SAS for unplanned postoperative ICU admission
+across 71,996 operations. EBL was undocumented in 28,776 (40.0%) and their
+anesthesia system displayed those entries as zero. The authors assigned zero
+EBL for SAS and used the nadirs of five-minute HR and MAP medians.
+
+The outcome-blinded VitalDB check found recorded RBC values in every
+operation with blank EBL. The median operative duration in the shared cohort
+was 95 minutes with blank EBL and 165 minutes with recorded EBL.
+
+| Cohort | Blank EBL | Recorded RBC transfusion among blank EBL | Eligible for zero-EBL imputation |
+| --- | ---: | ---: | ---: |
+| Shared AKI/ICU | 873 | 5 (0.57%) | 868 |
+| Broader ICU | 1,801 | 9 (0.50%) | 1,792 |
+| All VitalDB | 2,401 | 12 (0.50%) | 2,389 |
+
+The rule raises EBL availability to 3,151 of 3,156 operations (99.84%) in
+the shared cohort and 5,003 of 5,012 (99.82%) in broader ICU before waveform
+quality checks. Assigning zero awards the same three points as any EBL
+≤100 mL. With actual EBL of 101–600 mL it would raise SAS by one point.
+Absence of red-cell transfusion does not establish EBL ≤100 mL, and the
+imputation assumption has not been independently validated at SNUH.
+
+Use the verified native `Solar8000/HR`, `Solar8000/ART_MBP` and
+`Solar8000/NIBP_MBP` observations
 relative to the case-start EVENT clock in `[opstart, opend)`. Retain HR
 20–200 bpm and MAP 25–180 mmHg. Calculate the nadir of observed medians from
 operation-anchored five-minute bins, including the observed portion of the
@@ -94,8 +123,7 @@ last bin. Prefer arterial MAP within a bin. Use cuff MAP for bins without
 valid arterial observations. Detect new cuff readings before cropping from a
 changed value or a gap longer than 10 seconds. Duplicate timestamps count
 once and conflicting values at a timestamp are discarded. Require at least
-two distinct usable timestamps for each operative measure. Preserve the
-existing component cut points, artifact checks, and missingness policies.
+two distinct usable timestamps for each operative measure.
 
 The native data lack adjudicated pathological bradyarrhythmias, so SAS is a
 numeric approximation. EBL is a recorded case summary with uncertain
@@ -120,7 +148,7 @@ studies=/media/volume/catch22/data/aki_prediction_project/studies
 comparator_args=(
   --study-root "$studies/eeg-vitaldb-native-amplitude-harmonized-v1"
   --raw-dir /media/volume/catch22/projects/aki_prediction_project/data/raw
-  --output-root "$studies/vitaldb-clinical-comparators-v4"
+  --output-root "$studies/vitaldb-clinical-comparators-v5"
 )
 python -B -m results_recreation.clinical_comparators audit "${comparator_args[@]}"
 python -B -m results_recreation.clinical_comparators score "${comparator_args[@]}"
@@ -133,6 +161,8 @@ python -B -m results_recreation.clinical_comparators evaluate "${comparator_args
   Native smoke checks use a bounded case sample.
 - `score` writes `scores.csv` and `score_manifest.json`. Its resumable
   operation-level checkpoint stores one SAS extraction for both outcomes.
+  SAS `components_json` includes the recorded `ebl_ml`, the scoring value
+  `ebl_used_ml`, the boolean `ebl_imputed`, and the recorded `rbc_units`.
   Use `--limit-cases 12` for an isolated smoke. A bounded run remains
   incomplete for evaluation.
 - `evaluate` validates each definitive native amplitude-harmonized scope
@@ -144,6 +174,10 @@ python -B -m results_recreation.clinical_comparators evaluate "${comparator_args
   and AUROC to describe selection. Use saved ML classifications and the
   fixed comparator cutoffs for binary performance. Include the SPARK
   predictor mapping in the supplemental report.
+- Repeat SAS and matched ML evaluation with only scored operations that have
+  recorded EBL. The `sas_recorded_ebl_` versions of the three result CSVs
+  retain the full sensitivity results. Summarize the sensitivity briefly in
+  the supplement.
 - The evaluation produces `metrics.csv`, `paired_comparisons.csv`,
   `matched_coverage.csv`, a Word supplement, manuscript text and provenance
   in `evaluation_manifest.json`. Exit status 2 identifies pending scopes.
@@ -157,8 +191,9 @@ python -B -m results_recreation.clinical_comparators evaluate "${comparator_args
 3. [Nishimoto et al. independent SPARK validation](https://doi.org/10.1001/jamanetworkopen.2021.27362).
 4. [Gawande et al. original Surgical Apgar Score](https://pubmed.ncbi.nlm.nih.gov/17254923/).
 5. [Regenbogen et al. electronic-record SAS extraction](https://jamanetwork.com/journals/jamasurgery/fullarticle/404409).
-6. [Toyonaga et al. SAS and AKI after emergency surgery](https://pubmed.ncbi.nlm.nih.gov/28849594/).
-7. [Lone et al. SAS and AKI after radical cystectomy](https://doi.org/10.1016/j.urolonc.2021.09.006).
-8. [Lavezzo et al. postoperative ICU consensus](https://pmc.ncbi.nlm.nih.gov/articles/PMC11995668/).
-9. [VitalDB parameter definitions](https://vitaldb.net/docs/?documentId=OpenDataset/Overview.md) and [PhysioNet release](https://physionet.org/content/vitaldb/1.0.0/).
-10. [VitalDB metrology atlas cuff measurement analysis and implementation](https://vitaldb.metrology-atlas.org/examples/cuff-vs-arterial.html).
+6. [Wanderer JP, Anderson-Dam J, Levine W, Bittner EA. Development and validation of an intraoperative predictive model for unplanned postoperative intensive care. Anesthesiology. 2013, 119(3), 516–524.](https://doi.org/10.1097/ALN.0b013e31829ce8fd)
+7. [Toyonaga et al. SAS and AKI after emergency surgery](https://pubmed.ncbi.nlm.nih.gov/28849594/).
+8. [Lone et al. SAS and AKI after radical cystectomy](https://doi.org/10.1016/j.urolonc.2021.09.006).
+9. [Lavezzo et al. postoperative ICU consensus](https://pmc.ncbi.nlm.nih.gov/articles/PMC11995668/).
+10. [VitalDB parameter definitions](https://vitaldb.net/docs/?documentId=OpenDataset/Overview.md) and [PhysioNet release](https://physionet.org/content/vitaldb/1.0.0/).
+11. [VitalDB metrology atlas cuff measurement analysis and implementation](https://vitaldb.metrology-atlas.org/examples/cuff-vs-arterial.html).

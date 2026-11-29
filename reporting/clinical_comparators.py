@@ -24,6 +24,11 @@ INPUTS = {
 }
 PANEL = ["cohort_scope", "outcome", "comparator"]
 KEY = ["model_type", "feature_set"]
+RECORDED_EBL_FILES = (
+    "sas_recorded_ebl_metrics.csv",
+    "sas_recorded_ebl_paired_comparisons.csv",
+    "sas_recorded_ebl_matched_coverage.csv",
+)
 OPERATING_POINTS = {"asa_ge_3": "ASA ≥III", "sas_le_4": "SAS ≤4", "sas_le_7": "SAS ≤7", "spark_ge_40": "SPARK ≥40"}
 BINARY_METRICS = ("sensitivity", "specificity", "precision", "f1", "accuracy")
 SPARK_CLASS_BANDS = {"A": "<20", "B": "20–<40", "C": "40–<60", "D": "≥60"}
@@ -78,6 +83,19 @@ LIMITATIONS = (
     "model cutoffs represent different operating points. The intervals condition on the saved fits and "
     "use nominal coverage across comparisons. [2,5,7,8]",
 )
+SAS_EBL_METHODS = (
+    "For the primary SAS analysis, we assigned 0 mL of estimated blood loss (EBL) only when the EBL field "
+    "was blank and the recorded intraoperative red-cell transfusion was zero. We retained valid recorded "
+    "blood loss, including recorded zero. Wanderer et al. provide precedent for assigning zero to missing "
+    "EBL when calculating SAS. We restricted the sensitivity analysis to scorable operations with recorded "
+    "EBL and matched SAS and all models on those operations. [9]"
+)
+SAS_EBL_LIMITATIONS = (
+    "Operations without red-cell transfusion can still have blood loss above 100 mL. The zero-fill assumption "
+    "about documentation remains unverified at Seoul National University Hospital. The recorded-EBL analysis "
+    "changes the evaluated population, so shifts in benchmark performance can also reflect case mix."
+)
+SAS_EBL_REFERENCE = ("Wanderer JP et al. Anesthesiology. 2013;119:516–524.", "https://doi.org/10.1097/ALN.0b013e31829ce8fd")
 REFERENCES = (
     ("American Society of Anesthesiologists. Anesthesiology Open. 2026;1:e0002.",
      "https://doi.org/10.1097/ao9.0000000000000002"),
@@ -181,6 +199,81 @@ def _spark_predictor_mapping(doc) -> str:
     return "\n".join("| " + " | ".join(items) + " |" for items in markdown_rows)
 
 
+def _recorded_ebl_shift(primary: pd.DataFrame, recorded: pd.DataFrame) -> str:
+    if set(primary.index) != set(recorded.index):
+        raise ValueError("Recorded-EBL sensitivity uses different model configurations than the primary analysis")
+    parts = []
+    for metric, label in (("ap", "ΔAP"), ("auroc", "ΔAUROC")):
+        values = pd.concat([
+            primary.xs(metric, level="metric").delta.rename("primary"),
+            recorded.xs(metric, level="metric").delta.rename("recorded"),
+        ], axis=1).dropna()
+        if not values.empty:
+            shift = values.recorded - values.primary
+            reversals = int((values.recorded * values.primary < 0).sum())
+            parts.append(
+                f"{label} {shift.min():+.3f} to {shift.max():+.3f} (sign reversals {reversals}/{len(shift)})"
+            )
+    if not parts:
+        return ""
+    return "Changes in model-minus-SAS point differences (recorded EBL minus primary) were " + " and ".join(parts) + "."
+
+
+def _recorded_ebl_results(doc, output: Path, coverage: pd.DataFrame, primary_differences: dict) -> list[str]:
+    paths = [output / name for name in RECORDED_EBL_FILES]
+    present = [path.is_file() for path in paths]
+    if not any(present):
+        return []
+    if not all(present):
+        raise ValueError("Recorded-EBL SAS sensitivity requires all three aggregate files")
+    metrics, deltas, recorded = (pd.read_csv(path) for path in paths)
+    primary = coverage.loc[coverage.comparator.eq("sas")].set_index(PANEL, verify_integrity=True)
+    recorded = recorded.set_index(PANEL, verify_integrity=True)
+    if primary.empty or set(recorded.index) != set(primary.index):
+        raise ValueError("Recorded-EBL sensitivity coverage differs from the primary SAS panels")
+
+    heading(doc, "Surgical Apgar sensitivity with recorded blood loss")
+    results = []
+    for panel, denominator in recorded.iterrows():
+        scope, outcome, _ = panel
+        main = primary.loc[panel]
+        if (
+            (denominator.n_source_operations, denominator.n_source_patients, denominator.n_source_events)
+            != (main.n_source_operations, main.n_source_patients, main.n_source_events)
+            or denominator.n_operations > main.n_operations
+            or denominator.n_patients > main.n_patients
+            or denominator.n_events > main.n_events
+        ):
+            raise ValueError(f"Recorded-EBL SAS denominators differ from the primary cohort for {panel}")
+        n_imputed = main.n_operations - denominator.n_operations
+        description = f"{OUTCOMES[outcome]} in the {SCOPES[scope].lower()}"
+        if denominator.n_operations == 0:
+            result = (
+                f"For {description}, zero of {main.n_operations:,.0f} primary scorable operations "
+                "had recorded EBL."
+            )
+        else:
+            mask = metrics[PANEL].eq(panel).all(axis=1)
+            score, = metrics.loc[mask & metrics.model_type.eq("clinical_score")].itertuples(index=False)
+            differences = deltas.loc[deltas[PANEL].eq(panel).all(axis=1)].set_index(KEY + ["metric"], verify_integrity=True)
+            result = (
+                f"For {description}, recorded EBL was available for {denominator.n_operations:,.0f} of "
+                f"{main.n_operations:,.0f} primary scorable operations. "
+                f"The recorded subset included {denominator.n_patients:,.0f} patients and "
+                f"{denominator.n_events:,.0f} events ({denominator.prevalence:.1%}) versus "
+                f"{main.n_events:,.0f} ({main.prevalence:.1%}) in the primary analysis. "
+                f"The primary analysis included {n_imputed:,.0f} operations with imputed EBL. "
+                f"On the recorded subset, SAS yielded AP {_estimate(score.ap, score.ap_ci_lower, score.ap_ci_upper)} "
+                f"and AUROC {_estimate(score.auroc, score.auroc_ci_lower, score.auroc_ci_upper)}."
+            )
+            shift = _recorded_ebl_shift(primary_differences[panel], differences)
+            if shift:
+                result += " " + shift
+        note(doc, result)
+        results.append(result)
+    return results
+
+
 def write_supplement(output: Path) -> tuple[Path, Path]:
     """Render each comparator on its own validated denominator."""
     metrics = pd.read_csv(output / "metrics.csv")
@@ -243,28 +336,34 @@ def write_supplement(output: Path) -> tuple[Path, Path]:
         )
         results.append(" ".join(filter(None, (sentence, selection, class_summary))))
 
+    recorded_ebl_results = _recorded_ebl_results(doc, output, coverage, difference_panels)
+    methods = (*METHODS, SAS_EBL_METHODS) if recorded_ebl_results else METHODS
+    limitations = (*LIMITATIONS, SAS_EBL_LIMITATIONS) if recorded_ebl_results else LIMITATIONS
+    references = (*REFERENCES, SAS_EBL_REFERENCE) if recorded_ebl_results else REFERENCES
     spark_mapping = _spark_predictor_mapping(doc)
-    for title, paragraphs in (("Methods", METHODS), ("Limitations", LIMITATIONS)):
+    for title, paragraphs in (("Methods", methods), ("Limitations", limitations)):
         heading(doc, title)
         for paragraph in paragraphs:
             note(doc, paragraph)
     heading(doc, "References")
-    for index, (reference, url) in enumerate(REFERENCES, start=1):
+    for index, (reference, url) in enumerate(references, start=1):
         note(doc, f"{index}. {reference} {url}")
     manuscript = (
         "# Supplemental clinical benchmarks\n\n"
         "Place the clinical score tables after the primary model-comparison supplement. Cite the "
         "tables from the supplemental Methods and Results.\n\n"
         "## Methods\n\n"
-        + "\n\n".join(METHODS)
+        + "\n\n".join(methods)
         + "\n\n## Adapted SPARK predictor mapping\n\n"
         + spark_mapping
         + "\n\n## Results\n\n"
         + "\n\n".join(results)
+        + ("\n\n### Surgical Apgar sensitivity with recorded blood loss\n\n" + "\n\n".join(recorded_ebl_results)
+           if recorded_ebl_results else "")
         + "\n\n## Limitations\n\n"
-        + "\n\n".join(LIMITATIONS)
+        + "\n\n".join(limitations)
         + "\n\n## References\n\n"
-        + "\n".join(f"{index}. [{reference}]({url})" for index, (reference, url) in enumerate(REFERENCES, start=1))
+        + "\n".join(f"{index}. [{reference}]({url})" for index, (reference, url) in enumerate(references, start=1))
         + "\n"
     )
     document_path = output / "clinical_comparator_supplement.docx"

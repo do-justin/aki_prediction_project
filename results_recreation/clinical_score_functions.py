@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 import math
+from numbers import Real
 from statistics import median
 
 from data_preparation.vitaldb_native import VitalDBInventory, VitalDBSourceError, open_case
@@ -289,9 +290,30 @@ def _sas_points(ebl: float, lowest_map: float, lowest_hr: float, pathological_rh
     )
 
 
-def _sas_details(ebl: float | None, pathological_rhythm: bool | None = None) -> dict:
+def sas_blood_loss(ebl, rbc_units=None) -> dict:
+    """Assign zero EBL for scoring only when EBL is blank and RBC units are recorded as zero."""
+    recorded_ebl = _number(ebl)
+    units = _number(rbc_units)
+    missing_ebl = (
+        ebl is None
+        or isinstance(ebl, str) and not ebl.strip()
+        or isinstance(ebl, Real) and math.isnan(ebl)
+    )
+    imputed = missing_ebl and units == 0
+    used_ebl = 0.0 if imputed else recorded_ebl
+    if used_ebl is not None and used_ebl < 0:
+        used_ebl = None
     return {
-        "ebl_ml": ebl,
+        "ebl_ml": recorded_ebl,
+        "ebl_used_ml": used_ebl,
+        "ebl_imputed": imputed,
+        "rbc_units": units,
+    }
+
+
+def _sas_details(blood_loss: Mapping, pathological_rhythm: bool | None = None) -> dict:
+    return {
+        **blood_loss,
         "lowest_hr_bpm": None,
         "lowest_map_mmhg": None,
         "ebl_points": None,
@@ -310,15 +332,18 @@ def _sas_details(ebl: float | None, pathological_rhythm: bool | None = None) -> 
     }
 
 
-def sas_score(ebl, hr, art_map, cuff_map, opstart, opend, *, pathological_rhythm=False) -> dict:
-    """Surgical Apgar from observed measurements, including any actual cuff readings."""
-    return _sas_score(ebl, hr, art_map, cuff_map, opstart, opend, pathological_rhythm=pathological_rhythm)
+def sas_score(ebl, hr, art_map, cuff_map, opstart, opend, *, pathological_rhythm=False, rbc_units=None) -> dict:
+    """Surgical Apgar from case data and observed HR and MAP, including actual cuff readings."""
+    return _sas_score(
+        sas_blood_loss(ebl, rbc_units), hr, art_map, cuff_map, opstart, opend,
+        pathological_rhythm=pathological_rhythm,
+    )
 
 
-def _sas_score(ebl, hr, art_map, cuff_map, opstart, opend, *, pathological_rhythm, infer_cuff_readings=False) -> dict:
-    ebl = _number(ebl)
+def _sas_score(blood_loss, hr, art_map, cuff_map, opstart, opend, *, pathological_rhythm, infer_cuff_readings=False) -> dict:
+    ebl = blood_loss["ebl_used_ml"]
     interval = _ordered_interval(opstart, opend)
-    details = _sas_details(ebl, pathological_rhythm)
+    details = _sas_details(blood_loss, pathological_rhythm)
     if interval is None:
         return _result(missing=("invalid_operation_interval",), **details)
     start, end = interval
@@ -352,7 +377,7 @@ def _sas_score(ebl, hr, art_map, cuff_map, opstart, opend, *, pathological_rhyth
     missing = [
         reason
         for reason, applies in (
-            ("ebl_missing_or_invalid", ebl is None or ebl < 0),
+            ("ebl_missing_or_invalid", ebl is None),
             ("insufficient_hr_observations", hr_count < 2),
             ("insufficient_map_observations", map_count < 2),
         )
@@ -395,17 +420,17 @@ def sas_from_native(inventory: VitalDBInventory, row: Mapping) -> dict:
         "cuff_map_track_nonempty": cuff_nonempty,
     }
     interval = _ordered_interval(row.get("opstart"), row.get("opend"))
-    ebl = _number(row.get("intraop_ebl"))
+    blood_loss = sas_blood_loss(row.get("intraop_ebl"), row.get("intraop_rbc"))
     missing = [
         reason for reason, applies in (
             ("invalid_operation_interval", interval is None),
-            ("ebl_missing_or_invalid", ebl is None or ebl < 0),
+            ("ebl_missing_or_invalid", blood_loss["ebl_used_ml"] is None),
             ("hr_track_absent_or_empty", not hr_nonempty),
             ("map_tracks_absent_or_empty", not (art_nonempty or cuff_nonempty)),
         ) if applies
     ]
     if missing:
-        return _result(missing=missing, cuff_map_held_packets=None, **_sas_details(ebl), **track_details)
+        return _result(missing=missing, cuff_map_held_packets=None, **_sas_details(blood_loss), **track_details)
 
     start, end = interval
     recording, origin = open_case(inventory, caseid, SAS_TRACKS, start, end)
@@ -415,7 +440,7 @@ def sas_from_native(inventory: VitalDBInventory, row: Mapping) -> dict:
         for track, name, unit in zip(tracks, SAS_TRACKS, ("/min", "mmHg", "mmHg"), strict=True)
     )
     result = _sas_score(
-        ebl, hr, art_map, cuff_map, start, end, pathological_rhythm=None, infer_cuff_readings=True,
+        blood_loss, hr, art_map, cuff_map, start, end, pathological_rhythm=None, infer_cuff_readings=True,
     )
     result.update(track_details)
     return result

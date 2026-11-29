@@ -34,7 +34,7 @@ from results_recreation.clinical_comparator_evaluation import (
 
 
 REPO = Path(__file__).resolve().parents[1]
-PROTOCOL_VERSION = "vitaldb-clinical-comparators-v4"
+PROTOCOL_VERSION = "vitaldb-clinical-comparators-v5"
 SCOPES = {
     scope: tuple(dict.fromkeys(comparator for outcome in outcomes for comparator in OUTCOME_COMPARATORS[outcome]))
     for scope, outcomes in SCOPE_OUTCOMES.items()
@@ -43,7 +43,7 @@ SCOPE_COLUMNS = {scope: f"in_{scope}" for scope in SCOPES}
 IDS = ["caseid", "subjectid"]
 RAW_COLUMNS = IDS + [
     "age", "sex", "asa", "preop_dm", "emop", "department",
-    "preop_hb", "preop_alb", "preop_cr", "preop_na", "intraop_ebl", "opstart", "opend",
+    "preop_hb", "preop_alb", "preop_cr", "preop_na", "intraop_ebl", "intraop_rbc", "opstart", "opend",
 ]
 FROZEN_AUDIT_FILES = ("feasibility.json", "native_smoke.json", "tabular_scores.csv")
 SCORE_COLUMNS = IDS + [
@@ -146,7 +146,9 @@ def load_blinded_inputs(study: Path, raw: Path) -> BlindedInputs:
         if scope_hashes[scope] != confirmation["scopes"][scope]["selected_case_hash"]:
             raise ValueError(f"Audit roster differs from the confirmed {scope} roster")
     clinical_path = _inside(raw, "clinical_data.csv")
-    clinical = pd.read_csv(clinical_path, usecols=RAW_COLUMNS, encoding="utf-8-sig")
+    clinical = pd.read_csv(
+        clinical_path, usecols=RAW_COLUMNS, encoding="utf-8-sig", converters={"intraop_ebl": str},
+    )
     clinical["department"] = clinical["department"].fillna("").str.strip()
     operations = roster.merge(clinical, on=IDS, how="left", validate="one_to_one", indicator=True)
     if not operations["_merge"].eq("both").all() or not operations["caseid"].is_unique:
@@ -180,6 +182,8 @@ def _protocol_identity(inputs: BlindedInputs) -> dict:
                 "native_tracks": list(scores.SAS_TRACKS),
                 "bin_seconds": scores.SAS_BIN_SECONDS,
                 "cuff_new_reading_gap_seconds": scores.SAS_CUFF_GAP_SECONDS,
+                "ebl_policy": "impute_zero_only_if_ebl_blank_and_rbc_units_recorded_zero",
+                "recorded_ebl_only_sensitivity": True,
                 "any_aki_positive_at_or_below": SAS_AKI_THRESHOLD,
                 "icu_admission_positive_at_or_below": SAS_ICU_THRESHOLD,
             },
@@ -255,6 +259,18 @@ def _amount_counts(values: list) -> dict[str, int]:
     }
 
 
+def _sas_ebl_feasibility(cases: list[dict]) -> dict:
+    details = [scores.sas_blood_loss(case["intraop_ebl"], case["intraop_rbc"]) for case in cases]
+    imputed = sum(row["ebl_imputed"] for row in details)
+    available = sum(row["ebl_used_ml"] is not None for row in details)
+    return {
+        "recorded_valid": available - imputed,
+        "imputed_zero": imputed,
+        "unavailable": len(details) - available,
+        "available_fraction_before_waveform_qc": available / len(details) if details else None,
+    }
+
+
 def _spark_feasibility(cases: list[dict]) -> dict:
     scored = [case["spark"] for case in cases]
     available = [row for row in scored if row["status"] == "available"]
@@ -327,6 +343,7 @@ def _audit(inputs: BlindedInputs, output: Path, sample_size: int, command: list[
                 for index, name in enumerate(scores.SAS_TRACKS)
             },
             "recorded_ebl_ml": _amount_counts([case["intraop_ebl"] for case in roster]),
+            "sas_ebl_policy": _sas_ebl_feasibility(roster),
         }
         if "spark" in SCOPES[scope]:
             coverage[scope]["spark"] = _spark_feasibility(roster)
@@ -392,7 +409,10 @@ def _score_coverage(records: list[dict], comparator: str) -> dict:
             "hr_bin_coverage", "map_bin_coverage", "art_map_used_bins", "cuff_map_used_bins",
             "hr_median_cadence_seconds", "art_map_median_cadence_seconds", "cuff_map_median_cadence_seconds",
         ]
-        details = pd.DataFrame([json.loads(row["components_json"]) for row in available], columns=field_names)
+        components = [json.loads(row["components_json"]) for row in available]
+        imputed = sum(row["ebl_imputed"] for row in components)
+        status["available_case_ebl"] = {"recorded": len(available) - imputed, "imputed_zero": imputed}
+        details = pd.DataFrame(components, columns=field_names)
         status["available_case_qc_medians"] = details.astype(float).median().to_dict()
     return status
 
@@ -465,6 +485,7 @@ def _evaluate(inputs: BlindedInputs, output: Path, protocol_sha: str, study: Pat
     scores_frame = pd.read_csv(score_path, float_precision="round_trip")
     status = {}
     completed = []
+    recorded_ebl = []
     for scope, comparators in SCOPES.items():
         try:
             predictions, provenance = load_scope_predictions(study, scope)
@@ -483,13 +504,16 @@ def _evaluate(inputs: BlindedInputs, output: Path, protocol_sha: str, study: Pat
             scores_frame[SCOPE_COLUMNS[scope]] & scores_frame["comparator"].isin(comparators)
         ]
         completed.append(evaluate_scope(scope, subset, predictions))
+        recorded_ebl.append(evaluate_scope(scope, subset, predictions, recorded_ebl_only=True))
         status[scope] = {"status": "evaluated", "source": provenance}
     artifacts = {}
     if completed:
-        for filename, frames in zip(("metrics.csv", "paired_comparisons.csv", "matched_coverage.csv"),
-                                    zip(*completed)):
-            _write_text(output / filename, pd.concat(frames, ignore_index=True).to_csv(index=False))
-            artifacts[filename] = file_sha256(output / filename)
+        for prefix, results in (("", completed), ("sas_recorded_ebl_", recorded_ebl)):
+            for name, frames in zip(("metrics.csv", "paired_comparisons.csv", "matched_coverage.csv"),
+                                    zip(*results), strict=True):
+                filename = prefix + name
+                _write_text(output / filename, pd.concat(frames, ignore_index=True).to_csv(index=False))
+                artifacts[filename] = file_sha256(output / filename)
         for path in write_supplement(output):
             artifacts[path.name] = file_sha256(path)
     _write_json(output / "evaluation_manifest.json", {

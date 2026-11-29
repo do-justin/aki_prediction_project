@@ -204,10 +204,40 @@ def test_sas_does_not_fill_empty_bins_or_count_duplicate_samples():
 
 
 @pytest.mark.parametrize("value", [-1, None, nan, inf, "not recorded"])
-def test_sas_missing_ebl_is_not_zero(value):
+def test_sas_unavailable_ebl_without_documented_zero_rbc(value):
     result = scores.sas_score(value, [(0, 60), (1, 60)], [(0, 60), (1, 60)], (), 0, 300)
     assert result["status"] == "missing"
     assert result["reasons"] == ("ebl_missing_or_invalid",)
+
+
+@pytest.mark.parametrize("ebl", [None, "", " ", nan])
+def test_sas_imputes_blank_ebl_with_recorded_zero_rbc(ebl):
+    result = scores.sas_score(ebl, [(0, 75), (1, 75)], [(0, 60), (1, 60)], (), 0, 300, rbc_units=0)
+    assert result["status"] == "available"
+    assert result["ebl_ml"] is None
+    assert result["ebl_used_ml"] == result["rbc_units"] == 0
+    assert result["ebl_imputed"] is True
+    assert result["ebl_points"] == 3
+    assert result["score"] == 7
+
+
+@pytest.mark.parametrize(("ebl", "rbc"), [
+    (None, 1), (None, None), (None, nan), (None, inf), (None, -1), (None, ""),
+    (None, False), (-1, 0), (inf, 0), ("invalid", 0),
+])
+def test_sas_excludes_blank_ebl_with_transfusion_or_unknown_status_and_invalid_ebl(ebl, rbc):
+    result = scores.sas_score(ebl, [(0, 75), (1, 75)], [(0, 60), (1, 60)], (), 0, 300, rbc_units=rbc)
+    assert result["reasons"] == ("ebl_missing_or_invalid",)
+    assert result["ebl_imputed"] is False
+    assert result["ebl_used_ml"] is None
+
+
+@pytest.mark.parametrize(("ebl", "rbc", "points"), [(0, 2, 3), (500, 3, 2), (700, None, 1)])
+def test_sas_uses_recorded_ebl_regardless_of_rbc(ebl, rbc, points):
+    result = scores.sas_score(ebl, [(0, 75), (1, 75)], [(0, 60), (1, 60)], (), 0, 300, rbc_units=rbc)
+    assert result["ebl_ml"] == result["ebl_used_ml"] == ebl
+    assert result["ebl_imputed"] is False
+    assert result["ebl_points"] == points
 
 
 def test_sas_direction_fixed_class_and_documented_rhythm_exception():
@@ -223,14 +253,15 @@ def test_sas_direction_fixed_class_and_documented_rhythm_exception():
     assert result["score"] == 4 and result["hr_points"] == 0
 
 
-def test_sas_native_packets_use_event_origin_and_require_expected_units(monkeypatch):
+@pytest.mark.parametrize(("ebl", "rbc", "imputed"), [(10, 1, False), ("", 0, True)])
+def test_sas_native_packets_use_event_origin_and_require_expected_units(monkeypatch, ebl, rbc, imputed):
     records = [
         SimpleNamespace(type=2, fmt=1, unit="/min", recs=[{"dt": 110, "val": 60}, {"dt": 111, "val": 62}]),
         SimpleNamespace(type=2, fmt=1, unit="mmHg", recs=[{"dt": 110, "val": 60}, {"dt": 111, "val": 62}]),
     ]
     tracks = dict(zip(scores.SAS_TRACKS[:2], records))
     inventory = SimpleNamespace(cases={1: {"tracks": {track: {"nonempty": True} for track in tracks}}})
-    row = {"caseid": 1, "opstart": 10, "opend": 20, "intraop_ebl": 10}
+    row = {"caseid": 1, "opstart": 10, "opend": 20, "intraop_ebl": ebl, "intraop_rbc": rbc}
 
     def open_case(received, caseid, names, start, end):
         assert (received, caseid, names, start, end) == (inventory, 1, scores.SAS_TRACKS, 10, 20)
@@ -239,6 +270,10 @@ def test_sas_native_packets_use_event_origin_and_require_expected_units(monkeypa
     monkeypatch.setattr(scores, "open_case", open_case)
     result = scores.sas_from_native(inventory, row)
     assert result["status"] == "available"
+    assert result["ebl_ml"] == (None if imputed else ebl)
+    assert result["ebl_used_ml"] == (0 if imputed else ebl)
+    assert result["ebl_imputed"] is imputed
+    assert result["ebl_points"] == 3
     assert result["lowest_hr_bpm"] == result["lowest_map_mmhg"] == 61
     assert result["pathological_rhythm_confirmed"] is None
     assert result["art_map_track_nonempty"] is True
@@ -248,13 +283,16 @@ def test_sas_native_packets_use_event_origin_and_require_expected_units(monkeypa
         scores.sas_from_native(inventory, row)
 
 
-def test_sas_native_does_not_read_structurally_unavailable_recordings(monkeypatch):
+@pytest.mark.parametrize("rbc", [None, 0, 1])
+def test_sas_native_does_not_read_structurally_unavailable_recordings(monkeypatch, rbc):
     inventory = SimpleNamespace(cases={1: {"tracks": {scores.SAS_TRACKS[0]: {"nonempty": True}}}})
-    row = {"caseid": 1, "opstart": 10, "opend": 20, "intraop_ebl": None}
+    row = {"caseid": 1, "opstart": 10, "opend": 20, "intraop_ebl": None, "intraop_rbc": rbc}
     monkeypatch.setattr(scores, "open_case", lambda *_: pytest.fail("structurally unavailable case was opened"))
     result = scores.sas_from_native(inventory, row)
     assert result["status"] == "missing"
-    assert result["reasons"] == ("ebl_missing_or_invalid", "map_tracks_absent_or_empty")
+    ebl_reasons = () if rbc == 0 else ("ebl_missing_or_invalid",)
+    assert result["reasons"] == (*ebl_reasons, "map_tracks_absent_or_empty")
+    assert result["ebl_imputed"] is (rbc == 0)
     assert result["hr_track_present"] is True
     assert result["map_used_timestamps"] is None
 

@@ -298,22 +298,59 @@ def _bootstrap_rank_metrics(labels: np.ndarray, risks: list[np.ndarray], draws: 
     return estimates
 
 
+def _recorded_ebl_scores(scores: pd.DataFrame) -> pd.DataFrame:
+    """Retain the SAS roster and exclude only scoreable imputed EBL rows."""
+    if "components_json" not in scores:
+        raise ValueError("Recorded-EBL sensitivity requires SAS component provenance")
+    sas = scores.loc[scores.comparator.eq("sas")].reset_index(drop=True)
+    imputed_rows = []
+    for row in sas.loc[sas.status.eq("available")].itertuples():
+        try:
+            details = json.loads(row.components_json)
+            imputed = details["ebl_imputed"]
+            raw = details["ebl_ml"]
+            used = details["ebl_used_ml"]
+            rbc = details["rbc_units"]
+        except (TypeError, KeyError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Missing or invalid EBL provenance for SAS case {row.caseid}") from exc
+        if type(imputed) is not bool:
+            raise ValueError(f"Expected a boolean EBL imputation flag for SAS case {row.caseid}")
+        if imputed:
+            valid = (
+                raw is None and type(used) in (float, int) and used == 0
+                and type(rbc) in (float, int) and rbc == 0
+            )
+            imputed_rows.append(row.Index)
+        else:
+            valid = type(raw) in (float, int) and type(used) in (float, int) and np.isfinite(raw) and raw >= 0 and raw == used
+        if not valid:
+            raise ValueError(f"Inconsistent EBL provenance for SAS case {row.caseid}")
+    sas.loc[imputed_rows, "status"] = "excluded"
+    sas.loc[imputed_rows, "reasons"] = "ebl_imputed"
+    return sas
+
+
 def evaluate_scope(
-    scope: str, scores: pd.DataFrame, predictions: dict[tuple, PredictionSet], *, n_bootstrap: int = BOOTSTRAP_REPLICATES,
+    scope: str, scores: pd.DataFrame, predictions: dict[tuple, PredictionSet], *,
+    n_bootstrap: int = BOOTSTRAP_REPLICATES, recorded_ebl_only: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Return matched point metrics, paired differences, and score-specific coverage."""
+    """Return matched metrics, paired differences, and coverage for one analysis."""
     if n_bootstrap < 1:
         raise ValueError("At least one patient-cluster bootstrap draw is required")
     checked = _check_predictions(scope, predictions)
+    outcomes = SCOPE_OUTCOMES[scope]
+    comparators_by_outcome = dict.fromkeys(outcomes, ("sas",)) if recorded_ebl_only else OUTCOME_COMPARATORS
+    if recorded_ebl_only:
+        scores = _recorded_ebl_scores(scores)
     scores = scores.loc[:, SCORE_COLUMNS]
-    expected_scores = {comparator for outcome in SCOPE_OUTCOMES[scope] for comparator in OUTCOME_COMPARATORS[outcome]}
+    expected_scores = {comparator for outcome in outcomes for comparator in comparators_by_outcome[outcome]}
     if set(scores.comparator) != expected_scores or scores.duplicated(["caseid", "comparator"]).any():
         raise ValueError(f"Expected one score row per operation and comparator for {scope}")
     if scores[["caseid", "subjectid", "status"]].isna().any().any():
         raise ValueError(f"Missing score operation, patient or availability status for {scope}")
 
     metrics, deltas, coverage = [], [], []
-    for outcome in SCOPE_OUTCOMES[scope]:
+    for outcome in outcomes:
         models = {key: frame for key, frame in checked.items() if key[1] == outcome}
         reference = next(iter(models.values()))
         source_denominators = _denominators(reference)
@@ -321,7 +358,7 @@ def evaluate_scope(
             (family, feature_set): _point_rank_metrics(frame.y_true.to_numpy(), frame.y_prob_calibrated.to_numpy())
             for (family, _, _, feature_set), frame in models.items()
         }
-        for comparator in OUTCOME_COMPARATORS[outcome]:
+        for comparator in comparators_by_outcome[outcome]:
             score = scores[scores.comparator.eq(comparator)].set_index("caseid")
             if len(score) != len(reference) or not reference.caseid.isin(score.index).all():
                 raise ValueError(f"Score operations differ from the frozen roster for {scope}/{outcome}/{comparator}")
