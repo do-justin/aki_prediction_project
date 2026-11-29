@@ -105,7 +105,10 @@ def study(tmp_path, monkeypatch):
     eeg_catalog = input_dir / "eeg_source_tracks.csv"
     eeg_catalog.write_text("caseid,track\n5,BIS/EEG1_WAV\n")
     roster = input_dir / "cohort_rosters.json"
-    roster.write_text(json.dumps({"main_shared": {"intersection": main}}))
+    roster.write_text(json.dumps({
+        "main_shared": {"intersection": main},
+        "icu_waveform_sensitivity": {"intersection": broader},
+    }))
     metadata_path_for(matrix).write_text(json.dumps({
         "artifact_role": "step_05_merged", "schema_version": 5, "study_profile": "eeg", "branch": "non_windowed",
         "source_hashes": {
@@ -202,3 +205,31 @@ def test_resume_detects_same_size_source_change_and_roster_mismatch(study):
         numeric.prepare_numeric_features(**args)
     with pytest.raises(ArtifactCompatibilityError, match="Incompatible monitor-numeric extraction cache"):
         numeric.prepare_numeric_features(**(args | {"caseids": [3]}))
+
+
+def test_broader_icu_retains_operations_without_aki_ascertainment(study):
+    scope = "icu_waveform_sensitivity"
+    args = study.arguments
+    outputs = numeric.prepare_numeric_features(**args, cohort_scope=scope)
+
+    features = pd.read_csv(outputs["numeric_features"]).set_index("caseid")
+    assert study.calls == features.index.tolist() == [5, 3, 8, 1]
+    assert features.loc[3, list(numeric.NUMERIC_COLUMNS)].isna().all()
+    assert features.loc[8, "num_solar8000_hr_mean"] == 75
+    merged = pd.read_csv(outputs["merged_matrix"]).set_index("caseid")
+    assert pd.isna(merged.loc[8, "aki_label"])
+    assert merged.loc[8, "eligible_any_aki"] == 0
+    assert merged.loc[8, "eligible_icu_admission"] == 1
+    metadata = json.loads(metadata_path_for(args["output_dir"] / "aki_features_master_wide.csv").read_text())
+    assert metadata["monitor_numeric"]["cohort_scope"] == scope
+    fingerprint = json.loads((args["checkpoint_dir"] / "fingerprint.json").read_text())
+    assert fingerprint["payload"]["cohort_scope"] == scope
+
+
+def test_scope_is_part_of_diagnostic_checkpoint_identity(study):
+    args = study.arguments | {"caseids": [5]}
+    numeric.prepare_numeric_features(**args)
+    with pytest.raises(ArtifactCompatibilityError, match="Incompatible monitor-numeric extraction cache"):
+        numeric.prepare_numeric_features(**args, cohort_scope="icu_waveform_sensitivity")
+    with pytest.raises(ValueError, match="Unsupported monitor-numeric cohort scope"):
+        numeric.prepare_numeric_features(**args, cohort_scope="mortality_waveform_sensitivity")

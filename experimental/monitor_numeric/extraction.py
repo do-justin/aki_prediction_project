@@ -26,6 +26,7 @@ from data_preparation.artifact_metadata import (
 )
 from data_preparation.cohort_scopes import build_cohort_manifest, select_cohort, selected_case_hash
 from data_preparation.eeg_study import write_csv, write_json
+from experimental.monitor_numeric.reference import SUPPORTED_SCOPES
 
 
 PROTOCOL = "monitor-numeric-v1"
@@ -197,7 +198,9 @@ def _extract_case(job: tuple) -> dict:
     return payload
 
 
-def _reference_inputs(matrix: Path, roster: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict, dict]:
+def _reference_inputs(
+    matrix: Path, roster: Path, cohort_scope: str,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict, dict]:
     sidecar = metadata_path_for(matrix)
     reference_hashes = {
         "reference_matrix_sha256": file_sha256(matrix),
@@ -209,13 +212,13 @@ def _reference_inputs(matrix: Path, roster: Path) -> tuple[pd.DataFrame, pd.Data
             or metadata.get("diagnostic_trim") is not None
             or metadata.get("data_sha256") != reference_hashes["reference_matrix_sha256"]):
         raise ArtifactCompatibilityError(f"Expected the definitive whole-operation EEG matrix at {matrix}")
-    selected = select_cohort(frame, "main_shared")
-    frozen = json.loads(roster.read_text())["main_shared"]["intersection"]
+    selected = select_cohort(frame, cohort_scope)
+    frozen = json.loads(roster.read_text())[cohort_scope]["intersection"]
     identity = selected_case_hash(selected)
-    ref_scope = metadata["cohort_scopes"]["main_shared"]
+    ref_scope = metadata["cohort_scopes"][cohort_scope]
     if (sorted(selected["caseid"].tolist()) != frozen["caseids"] or frozen["selected_case_hash"] != identity
             or ref_scope["caseids"] != frozen["caseids"] or ref_scope["selected_case_hash"] != identity):
-        raise ArtifactCompatibilityError("Whole-operation EEG matrix and frozen shared cohort differ")
+        raise ArtifactCompatibilityError(f"Whole-operation EEG matrix and frozen cohort differ for {cohort_scope}")
     if set(NUMERIC_COLUMNS) & set(frame.columns):
         raise ArtifactCompatibilityError("Reference EEG data already contain monitor-numeric columns")
     return frame, selected, metadata, reference_hashes
@@ -273,8 +276,11 @@ def prepare_numeric_features(
     checkpoint_dir: Path,
     workers: int = 1,
     caseids: Sequence[int] | None = None,
+    cohort_scope: str = "main_shared",
 ) -> dict:
     """Prepare isolated numeric features and the model matrix, reusing validated case checkpoints."""
+    if cohort_scope not in SUPPORTED_SCOPES:
+        raise ValueError(f"Unsupported monitor-numeric cohort scope: {cohort_scope}")
     if workers < 1:
         raise ValueError("Numeric extraction requires at least one worker")
     raw_dir, reference_matrix, reference_roster, output_dir, checkpoint_dir = (
@@ -284,12 +290,13 @@ def prepare_numeric_features(
     protected = (raw_dir, reference_matrix.parent, reference_roster.parent)
     if any(path.is_relative_to(parent) for path in (output_dir, checkpoint_dir) for parent in protected):
         raise ValueError("Numeric preparation requires output directories outside the source and reference directories")
-    reference, selected, metadata, ref_hashes = _reference_inputs(reference_matrix, reference_roster)
+    reference, selected, metadata, ref_hashes = _reference_inputs(reference_matrix, reference_roster, cohort_scope)
+    scope_metadata = {"cohort_scope": cohort_scope} if cohort_scope != "main_shared" else {}
     diagnostic = caseids is not None
     if diagnostic:
         requested = set(caseids)
         if not requested or len(requested) != len(caseids) or not requested.issubset(selected["caseid"]):
-            raise ValueError("Diagnostic operations must be a unique nonempty subset of the shared cohort")
+            raise ValueError(f"Diagnostic operations must be a unique nonempty subset of {cohort_scope}")
         selected = selected.loc[selected["caseid"].isin(requested)]
         reference = selected
 
@@ -322,6 +329,7 @@ def prepare_numeric_features(
         "columns": list(NUMERIC_COLUMNS),
         "source_hashes": {**source_hashes, "vitaldb_release_track_dictionary_sha256": file_sha256(release_dictionary)},
         **ref_hashes,
+        **scope_metadata,
         "ordered_caseids": selected["caseid"].tolist(),
         "diagnostic": diagnostic,
         "extraction_code_sha256": file_sha256(Path(__file__)),
@@ -405,7 +413,8 @@ def prepare_numeric_features(
         available_columns=[*reference.columns, *NUMERIC_COLUMNS],
         monitor_numeric={
             "protocol": PROTOCOL, "columns": list(NUMERIC_COLUMNS), "diagnostic": diagnostic,
-            **ref_hashes, "fingerprint_sha256": digest, "numeric_features_sha256": hashes["numeric_features"],
+            **ref_hashes, **scope_metadata, "fingerprint_sha256": digest,
+            "numeric_features_sha256": hashes["numeric_features"],
             "sha256": hashes,
         },
     )

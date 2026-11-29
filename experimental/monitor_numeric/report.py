@@ -11,7 +11,9 @@ import numpy as np
 import pandas as pd
 
 from data_preparation.artifact_metadata import file_sha256
+from data_preparation.cohort_scopes import SCOPE_OUTCOMES
 from experimental.monitor_numeric.extraction import STATISTICS, TRACKS
+from experimental.monitor_numeric.reference import SUPPORTED_SCOPES
 from reporting.manuscript_workspace.revise_publication import add_frame, document, heading, note
 from reporting.table_rendering import write_markdown_sections
 from results_recreation import metrics_summary as metrics
@@ -89,9 +91,9 @@ LIMITATIONS = (
 )
 
 
-def _load_matched_sets(paths, *, diagnostic, expected_predictions):
+def _load_matched_sets(paths, *, diagnostic, expected_predictions, cohort_scope):
     groups = {(outcome, family) for outcome, family, _ in paths}
-    allowed = {(outcome, family) for outcome in OUTCOMES for family in FAMILIES}
+    allowed = {(outcome, family) for outcome in SCOPE_OUTCOMES[cohort_scope] for family in FAMILIES}
     if (not groups or groups - allowed or (not diagnostic and groups != allowed)
             or set(paths) != {(outcome, family, arm) for outcome, family in groups for arm in ARMS}):
         raise metrics.ValidationError("Monitor-numeric reporting requires all four arms for each requested outcome and model")
@@ -110,7 +112,7 @@ def _load_matched_sets(paths, *, diagnostic, expected_predictions):
         if required - set(frame) or frame[list(required)].isna().any().any():
             raise metrics.ValidationError(f"Missing monitor-numeric prediction identity in {path}")
         if ((pred.outcome, pred.branch, pred.feature_set, pred.cohort_scope, pred.validation_scheme)
-                != (outcome, "non_windowed", arm, "main_shared", "nested_cv")
+                != (outcome, "non_windowed", arm, cohort_scope, "nested_cv")
                 or metrics._model_id(pred.model_name) != family
                 or not frame["model_type"].eq(family).all()
                 or not frame["diagnostic"].eq(diagnostic).all()
@@ -120,7 +122,7 @@ def _load_matched_sets(paths, *, diagnostic, expected_predictions):
                 or frame["y_true"].nunique() != 2
                 or frame.groupby("subjectid")["outer_fold_id"].nunique().gt(1).any()
                 or (not diagnostic and set(frame["outer_fold_id"]) != set(range(5)))):
-            raise metrics.ValidationError(f"Invalid monitor-numeric outer-test predictions in {path}")
+            raise metrics.ValidationError(f"Invalid monitor-numeric outer-test predictions for {cohort_scope} in {path}")
 
         if outcome not in outcome_rosters:
             expected = frame if expected_predictions is None else expected_predictions[outcome]
@@ -130,7 +132,7 @@ def _load_matched_sets(paths, *, diagnostic, expected_predictions):
         if not metrics._prediction_frames_are_aligned(outcome_rosters[outcome], frame):
             raise metrics.ValidationError(f"Unmatched cases, labels, patients or outer folds in {path}")
         sets[outcome, family, arm] = replace(pred, df=frame, analysis_status="diagnostic" if diagnostic else "definitive")
-    if not diagnostic:
+    if not diagnostic and cohort_scope == "main_shared":
         aki, icu = (outcome_rosters[outcome][["caseid", "subjectid"]] for outcome in OUTCOMES)
         if not aki.equals(icu):
             raise metrics.ValidationError("Definitive outcomes must use the same operation and patient roster")
@@ -181,7 +183,7 @@ def _evaluate(sets, rosters, *, replicates, seed):
     return pd.DataFrame(performance), pd.DataFrame(contrasts), draw_hashes
 
 
-def _reconcile_reference(performance, reference, draw_hashes):
+def _reconcile_reference(performance, reference, draw_hashes, *, cohort_scope):
     keys = ["outcome", "model_type", "feature_set"]
     numeric_columns = [
         "n_patients",
@@ -201,7 +203,7 @@ def _reconcile_reference(performance, reference, draw_hashes):
     if missing:
         raise metrics.ValidationError(f"Reference metrics summary lacks columns {sorted(missing)}")
     reference = reference.loc[
-        reference["cohort_scope"].eq("main_shared") & reference["branch"].eq("non_windowed")
+        reference["cohort_scope"].eq(cohort_scope) & reference["branch"].eq("non_windowed")
         & reference["validation_scheme"].eq("nested_cv") & reference["feature_set"].isin((P, PW))
     ].assign(model_type=lambda frame: frame["model_name"].map(metrics._model_id))
     if reference.duplicated(keys).any():
@@ -210,7 +212,7 @@ def _reconcile_reference(performance, reference, draw_hashes):
     baselines = performance.loc[performance["feature_set"].isin((P, PW))].set_index(keys)
     for key, row in baselines.iterrows():
         if key not in reference.index:
-            raise metrics.ValidationError(f"Missing matched configuration in reference metrics summary: {key}")
+            raise metrics.ValidationError(f"Missing matched {cohort_scope} configuration in reference metrics summary: {key}")
         saved = reference.loc[key]
         if any(saved[field] != value for field, value in protocol.items()):
             raise metrics.ValidationError(f"Reference metrics summary protocol differs for {key}")
@@ -263,14 +265,17 @@ def _display_table(performance, contrasts):
     return pd.DataFrame(rows), primary.reset_index()
 
 
-def _write_handoff(path, performance, primary, *, bootstrap_replicates, diagnostic):
+def _write_handoff(path, performance, primary, *, bootstrap_replicates, diagnostic, broader_icu):
+    cohort = "broader ICU cohort" if broader_icu else "shared cohort"
+    suffix = " in the broader ICU cohort" if broader_icu else ""
     if diagnostic:
-        path.write_text("# Monitor-numeric diagnostic\n\nDiagnostic output for software verification.\n", encoding="utf-8")
+        path.write_text(f"# Monitor-numeric diagnostic{suffix}\n\nDiagnostic output for software verification.\n",
+                        encoding="utf-8")
         return
     n = int(performance["n"].iloc[0])
     patients = int(performance["n_patients"].iloc[0])
     results = [
-        f"The shared cohort included {n:,} operations from {patients:,} patients. "
+        f"The {cohort} included {n:,} operations from {patients:,} patients. "
         "The paired change in average precision after adding whole-operation Catch24 features "
         "to the preoperative and monitor-numeric model was as follows.",
     ]
@@ -280,16 +285,23 @@ def _write_handoff(path, performance, primary, *, bootstrap_replicates, diagnost
             for row in rows.itertuples()
         )
         results.append(f"For {OUTCOMES[outcome]}, ΔAP (95% CI) was {estimates}.")
+    population = (
+        "For the broader ICU sensitivity analysis, all four arms used the same waveform-qualified "
+        "operations with a source-defined ICU admission outcome. Operations with missing postoperative "
+        "creatinine ascertainment were eligible. All arms used the same patient-grouped outer, tuning "
+        "and calibration folds."
+        if broader_icu else
+        "The shared operative cohort, 72-hour creatinine-defined AKI and source-defined ICU admission endpoints, "
+        "and patient-grouped outer, tuning and calibration folds were identical across comparisons."
+    )
     paragraphs = [
-        "# Monitor-numeric sensitivity analysis",
+        f"# Monitor-numeric sensitivity analysis{suffix}",
         "## Methods",
         SOURCE_METHODS,
         FILTER_METHODS,
         "The four inputs were preoperative predictors alone, preoperative predictors with "
         "five whole-operation Catch24 waveform groups, preoperative predictors with monitor numerics, "
-        "and all three sources combined. The shared operative cohort, 72-hour creatinine-defined AKI "
-        "and source-defined ICU admission endpoints, and patient-grouped outer, tuning and calibration "
-        "folds were identical across comparisons. The validated LR, XGBoost and EBM procedures handled "
+        f"and all three sources combined. {population} The validated LR, XGBoost and EBM procedures handled "
         "missing features and fitted transformations, calibration and thresholds within the training data. "
         "We used calibrated outer-test predictions and calculated paired 95% percentile intervals from "
         f"{bootstrap_replicates:,} common patient-cluster bootstrap draws. Intervals are conditional on "
@@ -312,23 +324,32 @@ def build_report(
     diagnostic: bool = False,
     expected_predictions: Mapping[str, pd.DataFrame] | None = None,
     reference_summary: Path | None = None,
+    cohort_scope: str = "main_shared",
 ) -> dict:
     """Write a single table, supporting numerical source and a checksummed report manifest."""
+    if cohort_scope not in SUPPORTED_SCOPES:
+        raise ValueError(f"Unsupported monitor-numeric cohort scope {cohort_scope!r}")
     if bootstrap_replicates < 2 or (not diagnostic and (bootstrap_replicates, bootstrap_seed) != (5000, 0)):
         raise ValueError("Definitive reporting requires 5,000 paired bootstrap draws with seed 0")
     paths = {key: Path(path).resolve() for key, path in prediction_paths.items()}
     hashes = {str(path): file_sha256(path) for path in paths.values()}
-    sets, rosters = _load_matched_sets(paths, diagnostic=diagnostic, expected_predictions=expected_predictions)
+    sets, rosters = _load_matched_sets(
+        paths, diagnostic=diagnostic, expected_predictions=expected_predictions, cohort_scope=cohort_scope,
+    )
     performance, contrasts, draw_hashes = _evaluate(sets, rosters, replicates=bootstrap_replicates, seed=bootstrap_seed)
     reference_sha256 = None
     if reference_summary is not None and not diagnostic:
         reference_summary = Path(reference_summary).resolve()
         reference_sha256 = file_sha256(reference_summary)
-        _reconcile_reference(performance, pd.read_csv(reference_summary), draw_hashes)
+        _reconcile_reference(performance, pd.read_csv(reference_summary), draw_hashes, cohort_scope=cohort_scope)
     for frame in (performance, contrasts):
+        frame.insert(0, "cohort_scope", cohort_scope)
         frame.insert(0, "diagnostic", diagnostic)
     display, primary = _display_table(performance, contrasts)
-    title = f"Diagnostic only. {TABLE_TITLE}" if diagnostic else TABLE_TITLE
+    broader_icu = cohort_scope == "icu_waveform_sensitivity"
+    title = TABLE_TITLE + (" in the broader ICU cohort" if broader_icu else "")
+    if diagnostic:
+        title = f"Diagnostic only. {title}"
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -347,7 +368,7 @@ def build_report(
         note(doc, notes)
         doc.save(staging / "performance_table.docx")
         _write_handoff(staging / "manuscript_handoff.md", performance, primary,
-                       bootstrap_replicates=bootstrap_replicates, diagnostic=diagnostic)
+                       bootstrap_replicates=bootstrap_replicates, diagnostic=diagnostic, broader_icu=broader_icu)
 
         if any(file_sha256(Path(path)) != digest for path, digest in hashes.items()):
             raise metrics.ValidationError("A prediction file changed during monitor-numeric reporting")
@@ -355,7 +376,7 @@ def build_report(
             raise metrics.ValidationError("The reference metrics summary changed during monitor-numeric reporting")
         files = sorted(staging.iterdir())
         manifest = {
-            "schema_version": 1, "status": "validated", "diagnostic": diagnostic,
+            "schema_version": 1, "status": "validated", "diagnostic": diagnostic, "cohort_scope": cohort_scope,
             "bootstrap": {"replicates": bootstrap_replicates, "seed": bootstrap_seed, "stratified": False,
                           "cluster": "subjectid", "draw_sha256": draw_hashes},
             "prediction_sha256": hashes,

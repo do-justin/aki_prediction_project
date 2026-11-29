@@ -52,3 +52,34 @@ Step 07 fold outputs are under `results/catch22/experiments/main_shared/nested_c
 The supplemental AP table, numeric contrasts, predictor dictionary and
 manuscript handoff are under
 `results/catch22/paper/main_shared/nested_cv/monitor_numeric/`.
+
+## Optional broader ICU cohort
+
+Use `--cohort-scope icu_waveform_sensitivity` for the frozen waveform-qualified
+ICU cohort of 5,012 operations from 4,852 patients. Operations with a valid
+ICU label remain eligible when postoperative creatinine is missing. The four arms use
+the same operations, labels, and patient-grouped folds within this cohort.
+The run reuses the six matching ICU reference fits (P and P+W) and trains
+six new fits (P+N and P+N+W for LR, XGBoost, and EBM). It uses the same
+16-track registry, missingness policy, paired bootstrap, and priority gates.
+
+Run these commands from the checkout that includes the broader ICU option
+when the analysis is needed:
+
+```bash
+python -B -m experimental.monitor_numeric.study verify --cohort-scope icu_waveform_sensitivity
+nice -n 10 ionice -c 3 python -B -m experimental.monitor_numeric.study smoke --cohort-scope icu_waveform_sensitivity
+python -B -m experimental.monitor_numeric.study run --cohort-scope icu_waveform_sensitivity --wait-for-priority
+```
+
+Pass the same scope to `prepare` or `report` to stop after feature preparation
+or regenerate the report from saved predictions. The broader reference fits
+must be available for `verify`, and the definitive run requires the validated
+broader EEG manifest and a completed broader ICU diagnostic.
+
+The default broader study root is
+`/media/volume/catch22/data/aki_prediction_project/studies/monitor-numeric-icu-waveform-sensitivity-v1`.
+The three-row ICU table and paired contrasts are written under
+`results/catch22/paper/icu_waveform_sensitivity/nested_cv/monitor_numeric/`
+inside that root. Interpret the paired AP change within the broader cohort.
+AP levels can differ across cohorts because ICU prevalence and case mix differ.

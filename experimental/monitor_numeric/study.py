@@ -16,18 +16,23 @@ import time
 from artifact_paths import DEFAULT_ARTIFACT_ROOT, DEFAULT_MEDIA_ROOT, enforce_storage_policy
 from data_preparation.artifact_metadata import file_sha256, metadata_path_for
 from experimental.monitor_numeric.reference import (
-    BASELINES, FAMILIES, NUMERIC_ARMS, OUTCOMES, POLICY_FIELDS, REPORT_SETTINGS,
-    RESULTS_PATH, VALIDATION_SETTINGS, load_reference, model_dir, read_json,
-    require_hash, validate_reference_fits,
+    BASELINES, FAMILIES, NUMERIC_ARMS, POLICY_FIELDS, REPORT_SETTINGS,
+    SUPPORTED_SCOPES, VALIDATION_SETTINGS, load_reference, model_dir, read_json,
+    require_hash, results_path, validate_reference_fits,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STUDIES = DEFAULT_ARTIFACT_ROOT / "studies"
 DEFAULT_REFERENCE = STUDIES / "eeg-vitaldb-native-amplitude-harmonized-v1"
-DEFAULT_OUTPUT = STUDIES / "monitor-numeric-sensitivity-v1"
+STUDY_NAMES = {
+    "main_shared": "monitor-numeric-sensitivity-v1",
+    "icu_waveform_sensitivity": "monitor-numeric-icu-waveform-sensitivity-v1",
+}
 DEFAULT_CLINICAL = STUDIES / "vitaldb-clinical-comparators-v4"
 DEFAULT_RAW = DEFAULT_MEDIA_ROOT / "projects/aki_prediction_project/data/raw"
-REPORT_PATH = Path("results/catch22/paper/main_shared/nested_cv/monitor_numeric")
+
+def _report_path(cohort_scope: str) -> Path:
+    return Path("results/catch22/paper") / cohort_scope / "nested_cv/monitor_numeric"
 
 
 def _digest(value) -> str:
@@ -49,19 +54,22 @@ def _freeze(path: Path, payload: dict) -> None:
         _record(path, payload)
 
 
-def _output_root(path: Path, *inputs: Path) -> Path:
+def _output_root(path: Path, *inputs: Path, cohort_scope: str) -> Path:
     requested = path.expanduser().absolute()
     root = requested.resolve()
     if requested != root:
         raise ValueError(f"Output root must use its canonical path: {requested}")
     protected = {p.expanduser().resolve() for p in inputs}
-    own_study = (root / "control/supplement.json").is_file()
+    marker = root / "control/supplement.json"
+    own_study = marker.is_file()
+    if own_study and read_json(marker).get("cohort_scope", "main_shared") != cohort_scope:
+        raise ValueError(f"Output root belongs to a different monitor-numeric cohort: {root}")
     protected.update(p.resolve() for p in STUDIES.glob("*") if p.resolve() != root or not own_study)
     if any(root.is_relative_to(p) or p.is_relative_to(root) for p in protected):
         raise ValueError(f"Output root overlaps protected data or code: {root}")
     enforce_storage_policy({"monitor-numeric supplement": root})
     if root.exists():
-        if not (root / "control/supplement.json").is_file() and any(root.iterdir()):
+        if not own_study and any(root.iterdir()):
             raise ValueError(f"Output root is already in use: {root}")
         for path in root.rglob("*"):
             if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
@@ -143,8 +151,10 @@ def _plan_folds(frame, reference, *, diagnostic: bool) -> dict:
 
     counts = (2, 2, 2) if diagnostic else (5, 3, 5)
     plans = {}
-    for outcome in OUTCOMES:
-        _, X, y, caseids, groups = select_modeling_dataset(frame, outcome, "preop_only", cohort_scope="main_shared")
+    for outcome in reference.outcomes:
+        _, X, y, caseids, groups = select_modeling_dataset(
+            frame, outcome, "preop_only", cohort_scope=reference.cohort_scope,
+        )
         outer, actual = build_cv_splits(X, y, groups, counts[0], 42)
         if actual != counts[0]:
             raise ValueError(f"Outer fold count differs for {outcome}")
@@ -172,6 +182,7 @@ def _plan_folds(frame, reference, *, diagnostic: bool) -> dict:
 def _probe_and_smoke_cases(reference, raw: Path) -> tuple[list[int], list[int]]:
     """An outcome-blind reader probe and an independent two-class model diagnostic."""
     from data_preparation.cohort_scopes import select_cohort
+    from data_preparation.outcome_registry import get_trainable_outcome_spec
     from data_preparation.vitaldb_native import load_inventory
     import pandas as pd
 
@@ -189,11 +200,12 @@ def _probe_and_smoke_cases(reference, raw: Path) -> tuple[list[int], list[int]]:
     probe.update(patterns.values())
 
     matrix = pd.read_csv(reference.matrix, low_memory=False)
-    main = select_cohort(matrix, "main_shared").sort_values("caseid", kind="stable")
-    main = main.drop_duplicates("subjectid")
-    sampled = main.groupby(["aki_label", "y_icu_admit"], sort=True, group_keys=False).head(12)
-    if len(sampled) != 48:
-        raise ValueError("The diagnostic requires 12 separate patients in each joint outcome category")
+    cohort = select_cohort(matrix, reference.cohort_scope).sort_values("caseid", kind="stable")
+    cohort = cohort.drop_duplicates("subjectid")
+    labels = [get_trainable_outcome_spec(outcome).target_col for outcome in reference.outcomes]
+    sampled = cohort.groupby(labels, sort=True, group_keys=False).head(12)
+    if len(sampled) != 12 * 2 ** len(labels):
+        raise ValueError("The diagnostic requires 12 separate patients in each outcome category")
     return sorted(probe), sorted(set(sampled["caseid"]) | probe)
 
 
@@ -203,7 +215,7 @@ def _prepare(root: Path, reference, raw: Path, *, workers: int, caseids=None) ->
     outputs = prepare_numeric_features(
         raw_dir=raw, reference_matrix=reference.matrix, reference_roster=reference.roster,
         output_dir=root / "data/processed", checkpoint_dir=root / "control/extraction",
-        workers=workers, caseids=caseids,
+        workers=workers, caseids=caseids, cohort_scope=reference.cohort_scope,
     )
     _record(root / "control/preparation.json", outputs)
     print(f"Prepared monitor numerics for {outputs['operations']:,} operations "
@@ -222,8 +234,10 @@ def _check_preparation(root: Path, reference) -> Path:
     if Path(outputs["merged_matrix"]) != matrix or Path(outputs["matrix_sidecar"]) != metadata_path_for(matrix):
         raise ValueError("Numeric preparation uses an unexpected modeling matrix or sidecar")
     sidecar = read_json(metadata_path_for(matrix))
+    numeric = sidecar["monitor_numeric"]
     if (sidecar["data_sha256"] != outputs["sha256"]["merged_matrix"]
-            or any(sidecar["monitor_numeric"][f"{key}_sha256"] != reference.hashes[key]
+            or numeric.get("cohort_scope", "main_shared") != reference.cohort_scope
+            or any(numeric[f"{key}_sha256"] != reference.hashes[key]
                    for key in ("reference_matrix", "reference_sidecar", "reference_roster"))):
         raise ValueError("Numeric matrix provenance differs from the frozen reference")
     return matrix
@@ -241,7 +255,8 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
     sidecar = metadata_path_for(matrix)
     data = pd.read_csv(matrix, low_memory=False)
     dataset_hash, sidecar_hash = file_sha256(matrix), file_sha256(sidecar)
-    selected_hash = selected_case_hash(select_cohort(data, "main_shared"))
+    cohort_scope = reference.cohort_scope
+    selected_hash = selected_case_hash(select_cohort(data, cohort_scope))
     membership = get_feature_sets(data, branch="non_windowed")
     if any(membership[key] != value for key, value in reference.membership.items()):
         raise ValueError("Existing model feature membership changed")
@@ -257,7 +272,7 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
     folds = 2 if diagnostic else 5
     inner = 2 if diagnostic else 3
     trials = 1 if diagnostic else 50
-    results = root / RESULTS_PATH
+    results = root / results_path(cohort_scope)
     inventory_path = root / "control/fit_inventory.json"
     diagnostic_revisions = {}
     if diagnostic and inventory_path.is_file():
@@ -266,7 +281,7 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
         diagnostic_revisions = {record["key"]: record["validation_fingerprint"]["code_revision"]
                                 for record in read_json(inventory_path)["new_fits"]}
     completed = {}
-    for key in product(OUTCOMES, FAMILIES, BASELINES + NUMERIC_ARMS if diagnostic else NUMERIC_ARMS):
+    for key in product(reference.outcomes, FAMILIES, BASELINES + NUMERIC_ARMS if diagnostic else NUMERIC_ARMS):
         outcome, family, arm = key
         directory = model_dir(results, *key)
         if diagnostic:
@@ -283,12 +298,12 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
             dataset_hash=dataset_hash, validation_scheme="nested_cv", model_type=family,
             outcome=outcome, branch="non_windowed", feature_set=arm, outer_folds=folds,
             inner_folds=inner, calibration_folds=folds, repeats=1, n_trials=trials,
-            threads_per_model=threads, preserve_nan=True, base_random_state=42, cohort_scope="main_shared",
+            threads_per_model=threads, preserve_nan=True, base_random_state=42, cohort_scope=cohort_scope,
             selected_case_hash=selected_hash, fold_assignment_hash=plans[outcome]["fold_assignment_hash"],
             diagnostic=diagnostic, eeg_input_provenance_sha256=sidecar_hash,
         )
         expected["thread_environment"] = thread_env
-        config_key = f"main_shared/{family}/{outcome}/non_windowed/{arm}"
+        config_key = f"{cohort_scope}/{family}/{outcome}/non_windowed/{arm}"
         if config_key in diagnostic_revisions:
             expected["code_revision"] = diagnostic_revisions[config_key]
         if not diagnostic and any(expected[field] != reference_fp[field] for field in POLICY_FIELDS):
@@ -312,7 +327,7 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
                 print(f"Resuming an incomplete configuration {'/'.join(key)}", flush=True)
         if key not in completed:
             _run_fit(root, key, thread_env, threads, workers, folds, inner, trials,
-                     plans[outcome]["fold_assignment_hash"], diagnostic=diagnostic)
+                     plans[outcome]["fold_assignment_hash"], diagnostic=diagnostic, cohort_scope=cohort_scope)
             completed[key] = verify_completed_configuration(
                 directory, expected_fingerprint=expected, dataset_path=matrix, dataset=data,
             )
@@ -325,21 +340,24 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
     })
     from experimental.monitor_numeric.report import build_report
 
+    report = root / _report_path(cohort_scope)
     build_report(
         {key: Path(record["prediction_path"]) for key, record in combined.items()},
-        root / REPORT_PATH,
+        report,
         bootstrap_replicates=60 if diagnostic else REPORT_SETTINGS["bootstrap_replicates"],
         bootstrap_seed=REPORT_SETTINGS["bootstrap_seed"], diagnostic=diagnostic,
-        reference_summary=None if diagnostic else reference.root / RESULTS_PATH / "tables/metrics_summary.csv",
+        reference_summary=None if diagnostic else reference.root / results_path(cohort_scope) / "tables/metrics_summary.csv",
+        cohort_scope=cohort_scope,
     )
-    print(f"Validated report: {root / REPORT_PATH / 'report_manifest.json'}", flush=True)
+    print(f"Validated report: {report / 'report_manifest.json'}", flush=True)
 
 
-def _run_fit(root: Path, key, thread_env, threads, workers, folds, inner, trials, fold_hash, *, diagnostic):
+def _run_fit(root: Path, key, thread_env, threads, workers, folds, inner, trials, fold_hash, *,
+             diagnostic, cohort_scope):
     outcome, family, arm = key
     command = [sys.executable, "-B", "-m", "model_creation.step_07_train_evaluate",
                "--outcome", outcome, "--branch", "non_windowed", "--feature_set", arm, "--model_type", family,
-               "--cohort-scope", "main_shared", "--validation-scheme", "nested_cv",
+               "--cohort-scope", cohort_scope, "--validation-scheme", "nested_cv",
                "--outer-folds", str(folds), "--calibration-folds", str(folds), "--inner-folds", str(inner),
                "--n-trials", str(trials), "--max-workers", str(workers), "--threads-per-model", str(threads),
                "--repeats", "1", "--resume"]
@@ -349,7 +367,7 @@ def _run_fit(root: Path, key, thread_env, threads, workers, folds, inner, trials
     logs.mkdir(exist_ok=True)
     log = logs / f"{outcome}-{family}-{arm}.log"
     reservation = threads + workers + 1 if family == "ebm" else threads * workers
-    history = model_dir(root / RESULTS_PATH, *key) / "artifacts/trials"
+    history = model_dir(root / results_path(cohort_scope), *key) / "artifacts/trials"
     environment = {**os.environ, **thread_env, "AKI_EXPECTED_FOLD_HASH": fold_hash,
                    "AKI_CONFIG_CPU_RESERVATION": str(reservation), "AKI_TRIAL_HISTORY_DIR": str(history)}
     if diagnostic:
@@ -375,17 +393,23 @@ def _execution_identity(root: Path) -> dict:
     }
 
 
-def _require_smoke(root: Path) -> None:
+def _require_smoke(root: Path, reference) -> None:
     diagnostic = root / "diagnostic"
+    report = diagnostic / _report_path(reference.cohort_scope)
     inventory = read_json(diagnostic / "control/fit_inventory.json")
-    manifest = read_json(diagnostic / REPORT_PATH / "report_manifest.json")
-    if (not inventory.get("diagnostic") or len(inventory.get("new_fits", [])) != 24
-            or not manifest.get("diagnostic") or manifest.get("status") != "validated"):
-        raise ValueError("Definitive work requires a completed diagnostic fit and report")
+    manifest = read_json(report / "report_manifest.json")
+    expected_fits = {f"{reference.cohort_scope}/{family}/{outcome}/non_windowed/{arm}"
+                     for outcome, family, arm in product(reference.outcomes, FAMILIES, BASELINES + NUMERIC_ARMS)}
+    actual_fits = [row["key"] for row in inventory.get("new_fits", [])]
+    if (not inventory.get("diagnostic") or len(actual_fits) != len(expected_fits)
+            or set(actual_fits) != expected_fits or not manifest.get("diagnostic")
+            or manifest.get("status") != "validated"
+            or manifest.get("cohort_scope", "main_shared") != reference.cohort_scope):
+        raise ValueError("Definitive work requires a completed diagnostic fit and report for the selected cohort")
     for name, expected in manifest["artifact_sha256"].items():
         if Path(name).name != name:
             raise ValueError(f"Unexpected diagnostic report path: {name}")
-        require_hash(diagnostic / REPORT_PATH / name, expected)
+        require_hash(report / name, expected)
 
 
 def _arguments(argv):
@@ -394,7 +418,9 @@ def _arguments(argv):
     parser.add_argument("--reference-root", type=Path, default=DEFAULT_REFERENCE)
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW)
     parser.add_argument("--inventory", type=Path, default=DEFAULT_RAW.parent / "vitaldb-1.0.0.inventory.json")
-    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--cohort-scope", choices=SUPPORTED_SCOPES, default="main_shared",
+                        help="use the shared main cohort or the broader waveform-qualified ICU cohort")
+    parser.add_argument("--output-root", type=Path, help="defaults to the selected cohort's separate study root")
     parser.add_argument("--clinical-root", type=Path, default=DEFAULT_CLINICAL)
     parser.add_argument("--workers", type=int, default=2, help="workers for definitive native extraction")
     parser.add_argument("--wait-for-priority", action="store_true", help="keep the run queued while protected work is pending")
@@ -403,6 +429,8 @@ def _arguments(argv):
         parser.error("--workers must be positive")
     if args.wait_for_priority and args.stage != "run":
         parser.error("--wait-for-priority applies only to run")
+    if args.output_root is None:
+        args.output_root = STUDIES / STUDY_NAMES[args.cohort_scope]
     return args
 
 
@@ -410,7 +438,10 @@ def main(argv=None) -> int:
     args = _arguments(argv)
     raw, inventory, eeg, clinical = (p.expanduser().resolve() for p in
                                       (args.raw_dir, args.inventory, args.reference_root, args.clinical_root))
-    root = _output_root(args.output_root, PROJECT_ROOT, raw, inventory, eeg, clinical)
+    cohort_scope = args.cohort_scope
+    other_roots = [STUDIES / name for scope, name in STUDY_NAMES.items() if scope != cohort_scope]
+    root = _output_root(args.output_root, PROJECT_ROOT, raw, inventory, eeg, clinical, *other_roots,
+                        cohort_scope=cohort_scope)
     # A queued run does not hold the writer lock while the other studies run.
     queued_identity = (_execution_identity(root) if args.wait_for_priority
                        and (root / "control/protocol.json").is_file() else None)
@@ -428,16 +459,18 @@ def main(argv=None) -> int:
     with (control / "study.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _freeze(control / "supplement.json", {
-            "study": "monitor-numeric-sensitivity-v1", "reference_root": str(eeg),
+            "study": STUDY_NAMES[cohort_scope], "reference_root": str(eeg),
+            **({"cohort_scope": cohort_scope} if cohort_scope != "main_shared" else {}),
             "raw_dir": str(raw), "inventory": str(inventory), "clinical_priority_root": str(clinical),
         })
         active = root / "diagnostic" if args.stage == "smoke" else root
         _configure(active, raw, inventory)
         from experimental.monitor_numeric.extraction import NUMERIC_COLUMNS, TRACKS
 
-        reference = load_reference(eeg, raw, inventory)
+        reference = load_reference(eeg, raw, inventory, cohort_scope=cohort_scope)
         _freeze(control / "protocol.json", {
             "reference_hashes": reference.hashes, "split_cache_sha256": reference.cache_hashes,
+            **({"cohort_scope": cohort_scope} if cohort_scope != "main_shared" else {}),
             "tracks": [asdict(track) for track in TRACKS], "feature_columns": list(NUMERIC_COLUMNS),
             "unit_policy": "native unit or the verified release dictionary for declared blank headers",
             "interval": "[opstart, opend) relative to the native Case started event",
@@ -452,7 +485,7 @@ def main(argv=None) -> int:
             _prepare(active, reference, raw, workers=1, caseids=caseids)
             _fit_and_report(active, reference, {}, diagnostic=True)
         elif args.stage == "prepare":
-            _require_smoke(root)
+            _require_smoke(root, reference)
             _prepare(root, reference, raw, workers=args.workers)
         else:
             refs, reference_manifest = validate_reference_fits(reference, require_validated=args.stage != "verify")
@@ -469,12 +502,13 @@ def main(argv=None) -> int:
                     "split_plans": plans, "reference_fits": list(refs.values()),
                     "reference_run_manifest": reference_manifest,
                 })
-                print("Verified 12 reference fits and the frozen outer, HPO, and calibration partitions", flush=True)
+                print(f"Verified {len(refs)} reference fits and the frozen outer, HPO, and calibration partitions",
+                      flush=True)
             else:
                 execution_path = control / "execution_identity.json"
                 identity = {**_execution_identity(root), "reference_run_manifest": reference_manifest}
                 if args.stage == "run":
-                    _require_smoke(root)
+                    _require_smoke(root, reference)
                     if queued_identity is not None and queued_identity != _execution_identity(root):
                         raise ValueError("The verified checkout changed while the run was queued")
                     _freeze(execution_path, identity)
