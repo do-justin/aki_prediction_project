@@ -161,7 +161,18 @@ def load_data(branch: str) -> pd.DataFrame:
     if eeg_profile():
         if metadata.get("study_profile") != "eeg":
             raise ArtifactCompatibilityError(f"EEG study requires an EEG-profile merged artifact: {file_path}")
-        get_eeg_feature_sets(df, branch=branch)
+        if os.getenv("AKI_MONITOR_NUMERIC") == "1":
+            from data_preparation.artifact_metadata import file_sha256
+            from experimental.monitor_numeric.extraction import NUMERIC_COLUMNS, PROTOCOL
+
+            supplement = metadata.get("monitor_numeric", {})
+            if (supplement.get("protocol") != PROTOCOL
+                    or supplement.get("columns") != list(NUMERIC_COLUMNS)
+                    or metadata.get("data_sha256") != file_sha256(file_path)):
+                raise ArtifactCompatibilityError(f"Invalid monitor-numeric matrix provenance: {file_path}")
+            get_feature_sets(df, branch=branch)
+        else:
+            get_eeg_feature_sets(df, branch=branch)
     else:
         unexpected = sorted(set(get_feature_sets(df)["preop_only"]) - APPROVED_PREOP_COLUMNS)
         if unexpected:
@@ -209,7 +220,23 @@ def get_feature_sets(df: pd.DataFrame, *, branch: str | None = None) -> Dict[str
     Returns a dictionary of available feature sets based on columns in the dataframe.
     """
     if eeg_profile():
-        return get_eeg_feature_sets(df, branch=branch)
+        feature_sets = get_eeg_feature_sets(df, branch=branch)
+        if os.getenv("AKI_MONITOR_NUMERIC") == "1":
+            from experimental.monitor_numeric.extraction import NUMERIC_COLUMNS
+
+            numeric = list(NUMERIC_COLUMNS)
+            if (branch == "windowed"
+                    or [column for column in df if column.startswith("num_")] != numeric
+                    or not all(pd.api.types.is_numeric_dtype(df[column]) for column in numeric)):
+                raise ValueError("Monitor-numeric models require the registered whole-operation numeric columns.")
+            return {
+                **feature_sets,
+                "preop_and_monitor_numerics": feature_sets["preop_only"] + numeric,
+                "preop_and_monitor_numerics_and_all_five": (
+                    feature_sets["preop_only"] + numeric + feature_sets["all_five_waveforms"]
+                ),
+            }
+        return feature_sets
     all_cols = df.columns.tolist()
     feature_sets = {}
 

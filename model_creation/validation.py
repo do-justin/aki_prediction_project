@@ -275,12 +275,18 @@ def resolve_n_splits(
 def _balanced_grouped_splits(
     outcomes: tuple, patient_ids: tuple, n_splits: int, random_state: int,
     cache_dir: Optional[str] = None,
+    require_cached: bool = False,
 ) -> tuple[tuple[tuple[np.ndarray, np.ndarray], ...], int, float]:
     policy = {"strategy": GROUPED_SPLIT_STRATEGY, "selector_sha256": hashlib.sha256(
         inspect.getsource(_select_balanced_grouped_splits).encode()).hexdigest()}
+
+    def compute():
+        if require_cached:
+            raise ValueError(f"Missing or invalid frozen split cache: folds={n_splits}, seed={random_state}")
+        return _select_balanced_grouped_splits(outcomes, patient_ids, n_splits, random_state)
+
     return cached_grouped_splits(outcomes, patient_ids, n_splits, random_state, policy=policy,
-                                 compute=lambda: _select_balanced_grouped_splits(outcomes, patient_ids, n_splits, random_state),
-                                 cache_dir=cache_dir)
+                                 compute=compute, cache_dir=cache_dir)
 
 
 def _select_balanced_grouped_splits(
@@ -317,7 +323,8 @@ def describe_cv_split(y, groups, requested_splits: int, random_state: int) -> di
         return {"strategy": "stratified_kfold", "base_seed": random_state, "selected_seed": random_state,
                 "actual_folds": n_splits}
     _, seed, score = _balanced_grouped_splits(tuple(y.tolist()), tuple(groups.tolist()), n_splits, random_state,
-                                             os.getenv("AKI_SPLIT_CACHE_DIR", ""))
+                                             os.getenv("AKI_SPLIT_CACHE_DIR", ""),
+                                             os.getenv("AKI_REQUIRE_FROZEN_SPLITS") == "1")
     return {"strategy": GROUPED_SPLIT_STRATEGY, "base_seed": random_state, "selected_seed": seed,
             "class_count_imbalance": score, "actual_folds": n_splits}
 
@@ -334,7 +341,8 @@ def build_cv_splits(
         if len(X) != len(y) or len(groups) != len(y):
             raise ValueError("Features, outcomes, and patient groups must have equal lengths.")
         splits, _, _ = _balanced_grouped_splits(tuple(y.tolist()), tuple(groups.tolist()), n_splits, random_state,
-                                               os.getenv("AKI_SPLIT_CACHE_DIR", ""))
+                                               os.getenv("AKI_SPLIT_CACHE_DIR", ""),
+                                               os.getenv("AKI_REQUIRE_FROZEN_SPLITS") == "1")
         # Do not expose cached mutable arrays to callers.
         return [(train.copy(), val.copy()) for train, val in splits], n_splits
     else:
