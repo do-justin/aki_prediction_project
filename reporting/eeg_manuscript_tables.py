@@ -9,7 +9,6 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from reporting.clinical_comparators import COMPARATORS
 from reporting.manuscript_workspace.revise_publication import (
     MODEL_KEY, OUTCOME_KEY, abbreviation_key, add_frame, add_table, heading, note, row,
 )
@@ -48,13 +47,14 @@ COHORT_BANDS = (
 AGE_NOTE = "VitalDB ages recorded as >89 are counted as missing numeric age."
 CI_NOTE = "95% patient-cluster intervals are conditional on the saved outer-fold fits."
 CLINICAL_SCORE_GROUP = "Clinical score"
-CLINICAL_SCORE_LABELS = {**COMPARATORS, "spark": "Adapted SPARK index"}
+CLINICAL_SCORE_LABELS = {"asa": "ASA-PS", "sas": "Surgical Apgar Score", "spark": "Adapted SPARK"}
 CLINICAL_SCORE_NOTE = (
-    "Clinical score counts show scored/eligible operations (n/N). ASA physical status is preoperative. "
-    "Adapted SPARK uses actual duration at operation end. Numeric Surgical Apgar Score uses operative "
-    "monitoring and case-summary blood loss. Blank estimated blood loss was assigned 0 mL only when recorded "
-    "intraoperative red-cell transfusion was zero. Clinical scores use scorable operations and model estimates "
-    "use the full cohort. See the supplemental clinical benchmark tables for matched comparisons "
+    "Clinical score counts show scored/eligible operations (n/N). ASA-PS is preoperative. "
+    "Adapted SPARK uses actual duration at operation end. Surgical Apgar Score uses numeric intraoperative "
+    "heart rate and mean arterial pressure plus case-summary blood loss. Blank estimated blood loss was "
+    "assigned 0 mL only when recorded intraoperative red-cell transfusion was zero. Clinical scores use "
+    "scorable operations and model estimates use the full cohort. See the supplemental clinical benchmark "
+    "tables for matched comparisons "
     "and the recorded-blood-loss sensitivity analysis."
 )
 
@@ -336,23 +336,23 @@ def _table_2(doc, frame, *, manuscript):
             heading(doc, "Table 2. Performance by input configuration (continued)", page_break=True)
         table = add_table(doc, (.78, .67, 2.40, 1.07, 1.07, 1.07))
         row(table, frame.columns, header=True, compact=True)
-        for (outcome, model), group in display.groupby(["Outcome", "Model"], sort=False):
-            if model == CLINICAL_SCORE_GROUP:
-                row(table, (outcome, CLINICAL_SCORE_GROUP, "", "", ""), band=True, merge=((1, 2),), compact=True)
-                for values in group.itertuples(index=False, name=None):
-                    row(table, ("", "", *values[2:]), font_size=8.5, compact=True)
-                continue
-            scores = group[list(METRICS.values())].apply(lambda col: col.str.split("\n").str[0].astype(float))
-            best = (scores.AP.max(), scores.AUROC.max(), scores["Brier score"].min())
-            for i, values in enumerate(group.itertuples(index=False, name=None)):
+        for (_, model), group in display.groupby(["Outcome", "Model"], sort=False):
+            bold_columns = [()] * len(group)
+            if model != CLINICAL_SCORE_GROUP:
+                scores = group[list(METRICS.values())].apply(lambda col: col.str.split("\n").str[0].astype(float))
+                best = (scores.AP.max(), scores.AUROC.max(), scores["Brier score"].min())
+                bold_columns = [
+                    tuple(3 + j for j, (value, top) in enumerate(zip(values, best, strict=True)) if value == top)
+                    for values in scores.itertuples(index=False, name=None)
+                ]
+            for i, (values, bold) in enumerate(zip(group.itertuples(index=False, name=None), bold_columns, strict=True)):
                 shown = values if i == 0 else ("", "", *values[2:])
-                bold = tuple(3+j for j, (value, top) in enumerate(zip(scores.iloc[i], best, strict=True)) if value == top)
                 row(table, shown, font_size=8.5, compact=True, bold_columns=bold)
         interval_note = "Estimates (95% CIs)." if manuscript else CI_NOTE
         note(doc, interval_note + " Bold marks the highest AP and AUROC and lowest Brier score within each outcome and model. "
              + abbreviation_key(*MODEL_KEY, "AP", "AUROC"))
         if display.Model.eq(CLINICAL_SCORE_GROUP).any():
-            note(doc, CLINICAL_SCORE_NOTE)
+            note(doc, CLINICAL_SCORE_NOTE + " " + abbreviation_key("ASA-PS"))
         count += 1
     return count
 

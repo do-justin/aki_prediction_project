@@ -155,16 +155,23 @@ def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monke
         assert outcome.loc[outcome.Model.eq("Clinical score"), "Brier score"].eq("—").all()
     word = document("Table 2")
     assert tables.add_table_display(word, "Table 2", (table_2,), manuscript=True) == 1
-    assert "Adapted SPARK index (3/4)" in [cell.text for row in word.tables[0].rows for cell in row.cells]
     previous = document("Table 2")
     tables.add_table_display(previous, "Table 2", (baseline,), manuscript=True)
     before, after = previous.tables[0], word.tables[0]
     score_labels = set(table_2.loc[clinical_rows, "Input configuration"])
+    assert score_labels == {"ASA-PS (4/4)", "Surgical Apgar Score (4/4)", "Adapted SPARK (3/4)"}
+    clinical_word_rows = [row for row in after.rows if row.cells[2].text in score_labels]
+    assert len(clinical_word_rows) == 5
+    assert [(row.cells[0].text, row.cells[1].text) for row in clinical_word_rows if row.cells[1].text] == [
+        ("AKI", "Clinical score"), ("ICU admission", "Clinical score")
+    ]
+    for row in clinical_word_rows:
+        assert "<w:shd " not in row._tr.xml and "<w:gridSpan " not in row._tr.xml
+        assert not any(run.bold for cell in row.cells for paragraph in cell.paragraphs for run in paragraph.runs)
     assert before._tbl.tblGrid.xml == after._tbl.tblGrid.xml
     assert before._tbl.tblPr.xml == after._tbl.tblPr.xml
     assert [row._tr.xml for row in before.rows] == [
-        row._tr.xml for row in after.rows
-        if row.cells[1].text != "Clinical score" and row.cells[2].text not in score_labels
+        row._tr.xml for row in after.rows if row.cells[2].text not in score_labels
     ]
     curves = models["metrics"].assign(x=.1, y=.9, score=.6, prevalence=.5, operations=4, patients=4)
     fig, plotted = discrimination({"roc": curves}, "non_windowed", "roc", manuscript=True, asa_curve=sealed.asa_curves["roc"])
