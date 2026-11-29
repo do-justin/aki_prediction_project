@@ -142,3 +142,25 @@ Bootstrap reporting indexes saved draws by configuration for confidence interval
 The experimental scope uses the handoff's 23 named configurations and the three cohort–outcome combinations. All 414 configurations are fit independently, including the branch-specific clinical baselines. The shared whole-operation core runs first. Fit LR, XGBoost and EBM with 50 trials, training-partition balancing, and deterministic patient-grouped 5/3/5 validation. Report 5,000 patient-clustered bootstrap draws with seed 0 from the saved outer-test predictions.
 
 The experimental manifests use `eeg_main_shared_v1` and `eeg_icu_waveform_sensitivity_v1` with the existing internal scope keys. Sidecars carry selected EEG source, QC, descriptor availability, both-branch success, immutable inputs and split provenance. The model registry selects clinical variables from the approved whitelist and waveform descriptors from the exact five groups.
+
+### Add the monitor-numeric sensitivity analysis
+
+Use the saved shared and broader ICU monitor-numeric studies with the
+clinical manuscript inputs. The manuscript command appends Table S11 and
+extends the two existing supplementary CSVs when both roots are supplied.
+Select a new output directory for the combined package.
+
+```bash
+studies=/media/volume/catch22/data/aki_prediction_project/studies
+eeg="$studies/eeg-vitaldb-native-amplitude-harmonized-v1"
+python -B -m reporting.eeg_study \
+  --artifact-root "$eeg" --processed-dir "$eeg/data/processed" \
+  --clinical-score-root "$studies/vitaldb-clinical-comparators-v5" \
+  --physiologic-roots "$studies/monitor-numeric-sensitivity-v1" \
+                      "$studies/monitor-numeric-icu-waveform-sensitivity-v1" \
+  --manuscript-output "$eeg/results/catch22/clinical_physiologic_manuscript"
+```
+
+This reads the saved predictions and verifies the comparison cases, folds,
+and report checksums. The [manuscript handoff](../monitor_numeric/MANUSCRIPT_HANDOFF.md)
+contains suggested Results and Discussion text.

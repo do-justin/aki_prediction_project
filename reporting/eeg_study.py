@@ -40,8 +40,8 @@ from reporting.eeg_manuscript_figures import (
     decision_curves as _dca, discrimination as _discrimination,
 )
 from reporting.eeg_manuscript_tables import (
-    COHORT_SOURCES, PREDICTOR_DICTIONARIES, WAVEFORM_RATE_TRACKS, add_table_display, descriptive_tables,
-    performance_table, predictor_missingness, predictor_tables,
+    COHORT_SOURCES, PHYSIOLOGIC_TABLE_TITLE, PREDICTOR_DICTIONARIES, WAVEFORM_RATE_TRACKS, add_table_display,
+    descriptive_tables, performance_table, physiologic_delta_ap_table, predictor_missingness, predictor_tables,
 )
 from reporting.eeg_subgroup_performance import manuscript_subgroup_performance
 from reporting.figure_rendering import save_report_figure_bundle
@@ -67,7 +67,8 @@ LABELS = {
 MAIN = ("Figure 1", "Table 1", "Table 2", "Figure 2", "Figure 3", "Figure 4", "Figure 5")
 SUPPLEMENT = ("Table S1", "Table S2", *(f"Figure S{i}" for i in range(3, 11)))
 TITLES = {**FIGURE_TITLES, "Table 1": "Cohort characteristics", "Table 2": "Performance by input configuration",
-          "Table S1": "Predictors and feature extraction", "Table S2": "Main and broader ICU cohorts"}
+          "Table S1": "Predictors and feature extraction", "Table S2": "Main and broader ICU cohorts",
+          "Table S11": PHYSIOLOGIC_TABLE_TITLE}
 CI_NOTE = "95% patient-cluster intervals are conditional on the saved outer-fold fits."
 CAPTIONS = {
     "Figure 1": "First exclusions are counted once. The shared cohort supports both acute kidney injury (AKI) and intensive care unit (ICU) admission analysis.",
@@ -448,6 +449,10 @@ def _pdf_renderer():
     raise RuntimeError("LibreOffice Writer is required for manuscript-layout PDF proofs. Set AKI_EEG_SOFFICE to its executable.")
 
 
+def _supplement_labels(tables):
+    return (*SUPPLEMENT, "Table S11") if "Table S11" in tables else SUPPLEMENT
+
+
 def _books(out, tables, *, pdf_renderer=None, captions=CAPTIONS, manuscript=False):
     pdf_renderer = pdf_renderer or _pdf_renderer()
     write_table = partial(add_table_display, manuscript=True) if manuscript else add_table_display
@@ -456,7 +461,8 @@ def _books(out, tables, *, pdf_renderer=None, captions=CAPTIONS, manuscript=Fals
     with tempfile.TemporaryDirectory(prefix="eeg-word-proofs-") as temporary:
         staging = Path(temporary)
         proof_sources = []
-        for inventory, stem in ((MAIN, "Main_Figures_and_Tables"), (SUPPLEMENT, "Supplementary_Figures_and_Tables")):
+        for inventory, stem in ((MAIN, "Main_Figures_and_Tables"),
+                                (_supplement_labels(tables), "Supplementary_Figures_and_Tables")):
             doc = new_document(stem.replace("_", " "))
             figure_labels, table_count = [], 0
             for index, label in enumerate(inventory):
@@ -668,7 +674,8 @@ def _manuscript_destination(output, artifact_root, processed, *, sampling=LEGACY
 
 
 def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | None = None,
-                 manuscript_output: Path | None = None, clinical_score_root: Path | None = None) -> Path:
+                 manuscript_output: Path | None = None, clinical_score_root: Path | None = None,
+                 physiologic_roots: tuple[Path, Path] | None = None) -> Path:
     from reporting.eeg_manuscript_explanations import (
         heldout_figure, importance_figure, manuscript_explanation_sources, manuscript_response_support, response_figure,
     )
@@ -677,6 +684,11 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
     if clinical_score_root is not None and not manuscript:
         raise ValueError("Clinical score displays require a separate manuscript output")
     manuscript_layout = CLINICAL_SCORE_LAYOUT if clinical_score_root is not None else MANUSCRIPT_LAYOUT
+    if physiologic_roots is not None:
+        if not manuscript:
+            raise ValueError("Monitor-numeric displays require a separate manuscript output")
+        physiologic_roots = tuple(path.expanduser().resolve(strict=True) for path in physiologic_roots)
+        manuscript_layout += "-physiologic"
     pdf_renderer = _pdf_renderer()
     artifact_root = artifact_root.resolve()
     processed = _within(processed, artifact_root)
@@ -700,6 +712,10 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         clinical_score_root = clinical_score_root.expanduser().resolve()
         if output.is_relative_to(clinical_score_root) or clinical_score_root.is_relative_to(output):
             raise ValueError("The manuscript output must be separate from the clinical score study")
+    if physiologic_roots is not None and any(
+        output.is_relative_to(root) or root.is_relative_to(output) for root in physiologic_roots
+    ):
+        raise ValueError("The manuscript output must be separate from the monitor-numeric studies")
     enforce_storage_policy({"five_waveform_manuscript" if manuscript else "eeg_report": output})
     if not manuscript:
         fold_workers = _fold_worker_count(fold_workers)
@@ -736,6 +752,12 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         predictors, missing = predictor_missingness(studies, predictors)
         table_s1 = (predictors, channels, descriptors, missing)
     tables = {"Table 1": (table_1,), "Table 2": (table_2,), "Table S1": table_s1, "Table S2": (table_s2,)}
+    physiologic = None
+    if physiologic_roots is not None:
+        from reporting.eeg_physiologic import load_physiologic_results
+
+        physiologic = load_physiologic_results(*physiologic_roots, studies)
+        tables["Table S11"] = (physiologic_delta_ap_table(physiologic.primary_ap),)
     output.mkdir(parents=True, exist_ok=True)
     if not manuscript:
         fold_fingerprint = _fold_export_fingerprint()
@@ -745,7 +767,8 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         if manuscript:
             subgroups = manuscript_subgroup_performance(studies, processed / COHORT_SOURCES[0])
             supplement_data = write_supplementary_data(
-                out, studies, attrition, clinical.benchmark_tables if clinical is not None else None, subgroups=subgroups,
+                out, studies, attrition, clinical.benchmark_tables if clinical is not None else None,
+                subgroups=subgroups, physiologic=physiologic,
             )
         for label, frames in tables.items():
             for index, frame in enumerate(frames):
@@ -826,7 +849,7 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
                                                    for name in PREDICTOR_DICTIONARIES},
                   "displays": {label: {"title": TITLES[label], "files": sorted(p.name for p in out.glob(
                       f"{label.replace(' ', '_')}.*" if label.startswith("Figure") else f"{label.replace(' ', '_')}*"))}
-                      for label in (*MAIN, *SUPPLEMENT)},
+                      for label in (*MAIN, *_supplement_labels(tables))},
                   "attrition": {"file": str(attrition_path), "sha256": file_sha256(attrition_path)},
                   "sources": {scope: {"run_manifest": str(study["manifest_path"]),
                                       "run_manifest_sha256": file_sha256(study["manifest_path"]),
@@ -848,6 +871,10 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
                     "eeg_manuscript_explanations.py", "eeg_manuscript_data.py", "eeg_subgroup_performance.py",
                 )
             }
+            if physiologic is not None:
+                ledger["physiologic"] = physiologic.sources
+                source = Path(__file__).with_name("eeg_physiologic.py")
+                ledger["rendering_sources_sha256"][f"reporting/{source.name}"] = file_sha256(source)
             if clinical is not None:
                 ledger["clinical_scores"] = clinical.source
                 source = Path(__file__).with_name("eeg_clinical_scores.py")
@@ -882,9 +909,12 @@ def main():
                         help="Write a separate five-waveform manuscript package from the amplitude-screened study")
     parser.add_argument("--clinical-score-root", type=Path,
                         help="Add sealed clinical scores to Table 2 and ASA to Figure 3 in the manuscript package")
+    parser.add_argument("--physiologic-roots", type=Path, nargs=2, metavar=("SHARED_STUDY", "BROADER_ICU_STUDY"),
+                        help="Append Table S11 and extend both data attachments using the two completed monitor-numeric studies")
     args = parser.parse_args()
     print(build_report(args.artifact_root, args.processed_dir, fold_workers=args.fold_workers,
-                       manuscript_output=args.manuscript_output, clinical_score_root=args.clinical_score_root))
+                       manuscript_output=args.manuscript_output, clinical_score_root=args.clinical_score_root,
+                       physiologic_roots=tuple(args.physiologic_roots) if args.physiologic_roots else None))
 
 
 if __name__ == "__main__":

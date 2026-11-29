@@ -58,6 +58,12 @@ AGE_NOTE = "VitalDB ages recorded as >89 are counted as missing numeric age."
 CI_NOTE = "95% patient-cluster intervals are conditional on the saved outer-fold fits."
 CLINICAL_SCORE_GROUP = "Clinical score"
 CLINICAL_SCORE_LABELS = {"asa": "ASA-PS", "sas": "Surgical Apgar Score", "spark": "Adapted SPARK"}
+PHYSIOLOGIC_TABLE_TITLE = "Change in average precision after adding waveform features"
+PHYSIOLOGIC_ROWS = {
+    ("main_shared", "any_aki"): "AKI, shared cohort",
+    ("main_shared", "icu_admission"): "ICU admission, shared cohort",
+    ("icu_waveform_sensitivity", "icu_admission"): "ICU admission, broader cohort",
+}
 
 
 def _number(series):
@@ -649,6 +655,44 @@ def _predictors(doc, clinical, channels, descriptors, missing=None, *, manuscrip
     return 2 if denominators else 1
 
 
+def physiologic_delta_ap_table(primary: pd.DataFrame) -> pd.DataFrame:
+    """Format the nine paired AP contrasts for the supplemental display."""
+    keys = ["cohort_scope", "outcome", "model_type"]
+    indexed = primary.set_index(keys, verify_integrity=True)
+    wanted = {(scope, outcome, family) for scope, outcome in PHYSIOLOGIC_ROWS for family in FAMILIES}
+    if set(indexed.index) != wanted:
+        raise ValueError("Expected one primary physiologic AP contrast per outcome, cohort, and model")
+    values = indexed[["difference", "lower", "upper"]].to_numpy(dtype=float)
+    if not np.isfinite(values).all() or np.any(values[:, 1] > values[:, 2]):
+        raise ValueError("Invalid physiologic AP estimate or confidence interval")
+
+    rows = []
+    for (scope, outcome), label in PHYSIOLOGIC_ROWS.items():
+        row_values = {"Outcome and cohort": label}
+        for family, (family_label, _) in FAMILIES.items():
+            estimate, lower, upper = indexed.loc[(scope, outcome, family), ["difference", "lower", "upper"]]
+            row_values[family_label] = f"{estimate:+.3f}\n({lower:+.3f} to {upper:+.3f})".replace("-", "−")
+        rows.append(row_values)
+    return pd.DataFrame(rows)
+
+
+def _physiologic_delta_ap_display(doc, frame):
+    table = add_table(doc, (2.35, 1.57, 1.57, 1.57))
+    _compact_cell_margins(table)
+    row(table, frame.columns, header=True, compact=True)
+    for values in frame.itertuples(index=False, name=None):
+        row(table, values, compact=True)
+    for table_row in table.rows:
+        for cell in table_row.cells[1:]:
+            cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    note(doc, "Values are changes in AP (95% confidence intervals) after adding whole-operation Catch24 features "
+         "from all five waveforms to preoperative inputs and 96 summaries of 16 conventional monitor numerics. "
+         "Each contrast uses the same operations and outer folds within its cohort. " + CI_NOTE)
+    note(doc, "AKI, acute kidney injury. ICU, intensive care unit. AP, average precision. "
+         "LR, logistic regression. EBM, explainable boosting machine.")
+    return 1
+
+
 def add_table_display(doc, label, frames, *, manuscript: bool = False):
     """Append one numbered display below the caller's title and return the Word table count."""
     if label == "Table 1":
@@ -662,4 +706,6 @@ def add_table_display(doc, label, frames, *, manuscript: bool = False):
         note(doc, "Median (first, third quartiles) or n (%) of operations. The cohorts overlap. " + AGE_NOTE
              + " " + abbreviation_key(*OUTCOME_KEY, "BMI", "ASA-PS"))
         return 1
+    if label == "Table S11":
+        return _physiologic_delta_ap_display(doc, *frames)
     raise ValueError(f"Unknown EEG manuscript table: {label}")

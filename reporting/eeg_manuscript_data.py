@@ -33,6 +33,8 @@ INPUTS = {
     "all_five_waveforms": "All five waveforms",
     "preop_and_original_four": "Preoperative + original four waveforms",
     "preop_and_all_five": "Preoperative + all five waveforms",
+    "preop_and_monitor_numerics": "Preoperative + monitor numerics",
+    "preop_and_monitor_numerics_and_all_five": "Preoperative + monitor numerics + all five waveforms",
     **{f"{key}_only": f"{name[:1].upper() + name[1:]} only" for key, name in CHANNELS.items()},
     **{f"preop_and_{key}": f"Preoperative + {name}" for key, name in CHANNELS.items()},
     **{f"preop_and_{panel}_minus_{key}": f"Preoperative + {label} waveforms, excluding {name}"
@@ -49,7 +51,8 @@ COMPARISON_LABELS = {
     **CONTEXT_LABELS,
     "analysis": {"ml": "ML model comparisons", "clinical_matched": "Clinical benchmarks, primary matched analysis",
                  "sas_recorded_ebl": "Surgical Apgar Score, recorded EBL only",
-                 "subgroup": "Exploratory subgroup analysis"},
+                 "subgroup": "Exploratory subgroup analysis",
+                 "physiologic": "Monitor-numeric sensitivity analysis"},
     "record_type": {"paired_comparison": "Paired comparison", "clinical_benchmark": "Matched performance",
                     "subgroup_performance": "Subgroup performance"},
     "comparison_type": {"input": "Input configuration", "ablation": "Reduced waveform panel vs preoperative only",
@@ -57,7 +60,11 @@ COMPARISON_LABELS = {
                         "family": "Model family", "matched_population": "Performance on matched operations",
                         "ml_vs_clinical_score": "ML model vs clinical score",
                         "subgroup_performance": "Performance within subgroup",
-                        "subgroup_input": "Combined vs preoperative within subgroup"},
+                        "subgroup_input": "Combined vs preoperative within subgroup",
+                        "waveform_increment_given_numerics": "Waveform increment beyond preoperative inputs and monitor numerics",
+                        "waveform_vs_numeric": "Waveforms vs monitor numerics, with preoperative inputs",
+                        "numeric_increment_over_preop": "Monitor-numeric increment beyond preoperative inputs",
+                        "numeric_increment_given_waveforms": "Monitor-numeric increment beyond preoperative inputs and waveforms"},
     "designation": {"primary": "Primary", "secondary": "Secondary", "exploratory": "Exploratory"},
     "subgroup_variable": {"sex": "Recorded sex", "age_years": "Age at operation"},
     "metric": {"auprc": "Average precision (AP)", "ap": "Average precision (AP)", "auroc": "AUROC",
@@ -196,16 +203,41 @@ def _subgroup_comparisons(results, events):
     ]
 
 
-def write_supplementary_data(out, studies, attrition, clinical_tables=None, *, subgroups=None):
-    events = _event_counts(attrition)
-    performance = _performance(studies, events)
-    parts = [_ml_comparisons(studies, events)]
-    for analysis, tables in (clinical_tables or {}).items():
-        parts.extend(_clinical_comparisons(analysis, *tables))
-    if subgroups is not None:
-        parts.extend(_subgroup_comparisons(subgroups, events))
-    comparisons = pd.concat([part.reindex(columns=COMPARISON_COLUMNS) for part in parts], ignore_index=True)
-    comparisons[[*SUBGROUP_COUNTS, "bootstrap_seed"]] = comparisons[[*SUBGROUP_COUNTS, "bootstrap_seed"]].astype("Int64")
+def _physiologic_performance(physiologic, events):
+    from experimental.monitor_numeric.reference import NUMERIC_ARMS
+
+    rows = physiologic.metrics.loc[physiologic.metrics.feature_set.isin(NUMERIC_ARMS)]
+    rows = rows.assign(model_name=rows.model_type.map(MODELS))
+    return _performance({"physiologic": {"metrics": rows}}, events)
+
+
+def _physiologic_comparisons(physiologic, events):
+    keys = [*CONTEXT, "model_type"]
+    estimates = physiologic.metrics.melt(
+        id_vars=[*keys, "feature_set"], value_vars=["auprc", "auroc"],
+        var_name="metric", value_name="point_estimate",
+    )
+    counts = physiologic.metrics[[*CONTEXT, "n", "n_patients", "prevalence"]].drop_duplicates()
+    rows = _with_counts(physiologic.paired.merge(
+        counts.rename(columns={"n": "n_operations"}), on=CONTEXT, how="left", validate="many_to_one",
+    ), events)
+    for arm in ("candidate", "reference"):
+        rows = rows.merge(
+            estimates.rename(columns={"feature_set": f"{arm}_feature_set", "point_estimate": f"{arm}_estimate"}),
+            on=[*keys, "metric", f"{arm}_feature_set"], how="left", validate="many_to_one",
+        )
+    if not np.allclose(rows.candidate_estimate - rows.reference_estimate, rows.difference, rtol=0, atol=1e-12):
+        raise ValueError("Monitor-numeric paired differences disagree with their performance estimates.")
+    return rows.rename(columns={
+        "contrast": "comparison_type", "difference": "estimate", "lower": "ci_lower", "upper": "ci_upper",
+    }).assign(
+        analysis="physiologic", designation="exploratory", record_type="paired_comparison",
+        estimate_type="candidate_minus_reference", candidate_model=rows.model_type,
+        reference_model=rows.model_type, confidence_level=.95, interval_status="estimated",
+    )
+
+
+def _release_performance(performance):
     performance = _label_columns(performance.drop(columns="model_name"), {
         **CONTEXT_LABELS, "model_type": MODELS, "feature_set": INPUTS,
         "validation_scheme": {"nested_cv": "Patient-grouped nested cross-validation"},
@@ -213,12 +245,32 @@ def write_supplementary_data(out, studies, attrition, clinical_tables=None, *, s
                        "feature_set": "input_configuration"})
     performance["ci_method"] = INTERVAL_METHOD
     performance["classification_threshold_policy"] = "Fold-specific Youden J"
+    return performance
+
+
+def _release_comparisons(parts):
+    comparisons = pd.concat([part.reindex(columns=COMPARISON_COLUMNS) for part in parts], ignore_index=True)
+    comparisons[[*SUBGROUP_COUNTS, "bootstrap_seed"]] = comparisons[[*SUBGROUP_COUNTS, "bootstrap_seed"]].astype("Int64")
     comparisons = _label_columns(comparisons, COMPARISON_LABELS).rename(columns={
         "branch": "waveform_extraction_branch", "reference_feature_set": "reference_input_configuration",
         "candidate_feature_set": "candidate_input_configuration",
     })
     comparisons["ci_method"] = INTERVAL_METHOD
     comparisons.loc[comparisons.ci_lower.isna(), "ci_method"] = None
-    performance.to_csv(out / PERFORMANCE_FILE, index=False, encoding="utf-8-sig")
-    comparisons.to_csv(out / COMPARISON_FILE, index=False, encoding="utf-8-sig")
+    return comparisons
+
+
+def write_supplementary_data(out, studies, attrition, clinical_tables=None, *, subgroups=None, physiologic=None):
+    events = _event_counts(attrition)
+    performance = _performance(studies, events)
+    parts = [_ml_comparisons(studies, events)]
+    for analysis, tables in (clinical_tables or {}).items():
+        parts.extend(_clinical_comparisons(analysis, *tables))
+    if subgroups is not None:
+        parts.extend(_subgroup_comparisons(subgroups, events))
+    if physiologic is not None:
+        performance = pd.concat([performance, _physiologic_performance(physiologic, events)], ignore_index=True)
+        parts.append(_physiologic_comparisons(physiologic, events))
+    _release_performance(performance).to_csv(out / PERFORMANCE_FILE, index=False, encoding="utf-8-sig")
+    _release_comparisons(parts).to_csv(out / COMPARISON_FILE, index=False, encoding="utf-8-sig")
     return [PERFORMANCE_FILE, COMPARISON_FILE]
