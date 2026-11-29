@@ -93,6 +93,18 @@ def test_report_uses_paired_patient_draws_and_exports_one_display(tmp_path):
     assert "software verification" in (output / "manuscript_handoff.md").read_text()
 
 
+
+def test_parallel_report_preserves_serial_bootstrap_and_paired_outputs(tmp_path):
+    paths = _prediction_paths(tmp_path / "models")
+    serial = report.build_report(paths, tmp_path / "serial", diagnostic=True, bootstrap_replicates=40)
+    parallel = report.build_report(
+        paths, tmp_path / "parallel", diagnostic=True, bootstrap_replicates=40, bootstrap_workers=3,
+    )
+    assert serial["bootstrap"] == parallel["bootstrap"]
+    for name in ("model_metrics.csv", "paired_contrasts.csv", "performance_table.md"):
+        assert serial["artifact_sha256"][name] == parallel["artifact_sha256"][name]
+
+
 @pytest.mark.parametrize("column,value", [("y_true", 1), ("subjectid", 900), ("outer_fold_id", 1)])
 def test_report_rejects_unmatched_identity_before_publishing(tmp_path, column, value):
     paths = _prediction_paths(tmp_path / "models")

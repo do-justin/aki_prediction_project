@@ -52,3 +52,13 @@ Step 07 fold outputs are under `results/catch22/experiments/main_shared/nested_c
 The supplemental AP table, numeric contrasts, predictor dictionary and
 manuscript handoff are under
 `results/catch22/paper/main_shared/nested_cv/monitor_numeric/`.
+
+## CPU allocation
+
+Definitive extraction, fitting, and bootstrap reporting default to all CPUs
+available to the process. Use `--cpu-budget` to cap the total and `--workers`
+to cap native extraction separately. The training scheduler runs independent
+configurations concurrently and uses the frozen per-model thread settings.
+Bootstrap workers evaluate slices of the same patient draws used by the serial
+reporter. Extraction checkpoints retain the same format and validation rules
+at every worker count.

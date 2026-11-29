@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Mapping
 
+from joblib import delayed
 import numpy as np
 import pandas as pd
 
@@ -142,13 +143,48 @@ def _interval(values, replicates, *, label):
     return {"lower": lower, "upper": upper, "bootstrap_valid": finite}
 
 
-def _evaluate(sets, rosters, *, replicates, seed):
+def _bootstrap_chunk(predictions, draws, first_id):
+    frames = []
+    for (family, arm), prediction in predictions.items():
+        scores = metrics._bootstrap_metrics(prediction, len(draws), indices_list=draws)
+        scores = scores.loc[:, ["bootstrap_id", *BOOTSTRAP_COLUMNS]]
+        scores["bootstrap_id"] += first_id
+        scores["family"] = family
+        scores["feature_set"] = arm
+        frames.append(scores)
+    return pd.concat(frames, ignore_index=True)
+
+
+def _bootstrap_by_model(predictions, draws, workers):
+    if workers == 1:
+        chunks = [_bootstrap_chunk(predictions, draws, 0)]
+    else:
+        # Each process receives one slice of the shared draws and evaluates every
+        # arm against it. Send only the columns needed to score each replicate.
+        columns = ["y_true", "y_prob_calibrated", "y_pred_label", "threshold"]
+        inputs = {key: replace(prediction, df=prediction.df.loc[:, columns])
+                  for key, prediction in predictions.items()}
+        jobs = min(workers, len(draws))
+        boundaries = [i * len(draws) // jobs for i in range(jobs + 1)]
+        tasks = [delayed(_bootstrap_chunk)(inputs, draws[start:stop], start)
+                 for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True)]
+        chunks = metrics._run_bootstrap_jobs(
+            tasks, n_jobs=jobs, parallel_backend="processes", timeout=None, max_retries=1,
+        )
+    return pd.concat(chunks, ignore_index=True).set_index(
+        ["family", "feature_set", "bootstrap_id"], verify_integrity=True,
+    )
+
+
+def _evaluate(sets, rosters, *, replicates, seed, bootstrap_workers=1):
     performance, contrasts, draw_hashes = [], [], {}
     for outcome in OUTCOMES:
         if outcome not in rosters:
             continue
         draws = metrics._generate_bootstrap_indices(rosters[outcome], replicates, stratified=False, seed=seed)
         draw_hashes[outcome] = metrics.bootstrap_draw_hash(draws)
+        predictions = {(family, arm): pred for (target, family, arm), pred in sets.items() if target == outcome}
+        bootstrap = _bootstrap_by_model(predictions, draws, bootstrap_workers)
         for family in FAMILIES:
             if (outcome, family, P) not in sets:
                 continue
@@ -157,9 +193,7 @@ def _evaluate(sets, rosters, *, replicates, seed):
             for arm in ARMS:
                 pred = sets[outcome, family, arm]
                 points[arm] = metrics.compute_point_metrics(pred)
-                boots[arm] = metrics._bootstrap_metrics(pred, replicates, indices_list=draws).set_index(
-                    "bootstrap_id", verify_integrity=True,
-                )
+                boots[arm] = bootstrap.xs((family, arm), level=("family", "feature_set"))
                 row = {
                     **identity, "feature_set": arm, "input_configuration": ARMS[arm],
                     "n_patients": pred.df["subjectid"].nunique(), **points[arm],
@@ -309,17 +343,23 @@ def build_report(
     *,
     bootstrap_replicates: int = 5000,
     bootstrap_seed: int = 0,
+    bootstrap_workers: int = 1,
     diagnostic: bool = False,
     expected_predictions: Mapping[str, pd.DataFrame] | None = None,
     reference_summary: Path | None = None,
 ) -> dict:
     """Write a single table, supporting numerical source and a checksummed report manifest."""
+    if bootstrap_workers < 1:
+        raise ValueError("Bootstrap workers must be positive")
     if bootstrap_replicates < 2 or (not diagnostic and (bootstrap_replicates, bootstrap_seed) != (5000, 0)):
         raise ValueError("Definitive reporting requires 5,000 paired bootstrap draws with seed 0")
     paths = {key: Path(path).resolve() for key, path in prediction_paths.items()}
     hashes = {str(path): file_sha256(path) for path in paths.values()}
     sets, rosters = _load_matched_sets(paths, diagnostic=diagnostic, expected_predictions=expected_predictions)
-    performance, contrasts, draw_hashes = _evaluate(sets, rosters, replicates=bootstrap_replicates, seed=bootstrap_seed)
+    performance, contrasts, draw_hashes = _evaluate(
+        sets, rosters, replicates=bootstrap_replicates, seed=bootstrap_seed,
+        bootstrap_workers=bootstrap_workers,
+    )
     reference_sha256 = None
     if reference_summary is not None and not diagnostic:
         reference_summary = Path(reference_summary).resolve()

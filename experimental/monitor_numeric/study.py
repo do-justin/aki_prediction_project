@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 from artifact_paths import DEFAULT_ARTIFACT_ROOT, DEFAULT_MEDIA_ROOT, enforce_storage_policy
 from data_preparation.artifact_metadata import file_sha256, metadata_path_for
@@ -200,6 +201,7 @@ def _probe_and_smoke_cases(reference, raw: Path) -> tuple[list[int], list[int]]:
 def _prepare(root: Path, reference, raw: Path, *, workers: int, caseids=None) -> dict:
     from experimental.monitor_numeric.extraction import prepare_numeric_features
 
+    print(f"Preparing native monitor numerics with up to {workers} workers", flush=True)
     outputs = prepare_numeric_features(
         raw_dir=raw, reference_matrix=reference.matrix, reference_roster=reference.roster,
         output_dir=root / "data/processed", checkpoint_dir=root / "control/extraction",
@@ -229,12 +231,14 @@ def _check_preparation(root: Path, reference) -> Path:
     return matrix
 
 
-def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, report_only: bool = False) -> None:
+def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool,
+                    cpu_budget: int, report_only: bool = False) -> None:
     from data_preparation.cohort_scopes import select_cohort, selected_case_hash
+    from model_creation.config_scheduler import run_configurations
+    from model_creation.experiment_queue import resource_plan
     from model_creation.run_inventory import verify_completed_configuration
     from model_creation.utils import get_feature_sets
     from model_creation.validation import build_validation_fingerprint, compare_validation_fingerprints
-    from runtime_resources import available_cpu_count
     import pandas as pd
 
     matrix = _check_preparation(root, reference)
@@ -266,19 +270,19 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
         diagnostic_revisions = {record["key"]: record["validation_fingerprint"]["code_revision"]
                                 for record in read_json(inventory_path)["new_fits"]}
     completed = {}
-    for key in product(OUTCOMES, FAMILIES, BASELINES + NUMERIC_ARMS if diagnostic else NUMERIC_ARMS):
+    jobs, pending = [], {}
+    configurations = list(product(OUTCOMES, FAMILIES, BASELINES + NUMERIC_ARMS if diagnostic else NUMERIC_ARMS))
+    for key in configurations:
         outcome, family, arm = key
         directory = model_dir(results, *key)
         if diagnostic:
             thread_env = {"OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                           "OMP_NUM_THREADS": "2", "NUMBA_NUM_THREADS": "2"}
-            threads, workers = 2, 1
+            threads = 2
         else:
             reference_fp = refs[(outcome, family, BASELINES[0])]["validation_fingerprint"]
-            threads, workers = reference_fp["threads_per_model"], 2
+            threads = reference_fp["threads_per_model"]
             thread_env = reference_fp["thread_environment"]
-        if not report_only and available_cpu_count() < threads + (workers + 1 if family == "ebm" else 0):
-            raise ValueError(f"Insufficient CPU capacity for the fixed {family} fit settings")
         expected = build_validation_fingerprint(
             dataset_hash=dataset_hash, validation_scheme="nested_cv", model_type=family,
             outcome=outcome, branch="non_windowed", feature_set=arm, outer_folds=folds,
@@ -310,14 +314,37 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
                 if saved and not compare_validation_fingerprints(expected, saved)[0]:
                     raise
                 print(f"Resuming an incomplete configuration {'/'.join(key)}", flush=True)
-        if key not in completed:
-            _run_fit(root, key, thread_env, threads, workers, folds, inner, trials,
-                     plans[outcome]["fold_assignment_hash"], diagnostic=diagnostic)
+        if key in completed:
+            print(f"Verified saved fit {'/'.join(key)}", flush=True)
+            continue
+        resources = resource_plan(SimpleNamespace(
+            cpu_budget=cpu_budget, scheduler="optimized", max_workers=1 if diagnostic else folds,
+            threads_per_model=threads, blas_threads=int(thread_env["OPENBLAS_NUM_THREADS"]),
+        ), family)
+        jobs.append(_fit_job(
+            root, key, config_key, thread_env, resources, folds, inner, trials,
+            plans[outcome]["fold_assignment_hash"], diagnostic=diagnostic,
+        ))
+        pending[config_key] = (key, directory, expected)
+
+    def finished(record):
+        if record["exit_code"] == 0:
+            key, directory, expected = pending[record["key"]]
             completed[key] = verify_completed_configuration(
                 directory, expected_fingerprint=expected, dataset_path=matrix, dataset=data,
             )
-        print(f"Verified {'diagnostic' if diagnostic else 'definitive'} fit {'/'.join(key)}", flush=True)
+            print(f"Verified {'diagnostic' if diagnostic else 'definitive'} fit {'/'.join(key)}", flush=True)
 
+    if jobs:
+        print(f"Dispatching {len(jobs)} configurations with a {cpu_budget}-CPU budget", flush=True)
+        records = run_configurations(
+            jobs, output_dir=root / "control/training_scheduler", cpu_budget=cpu_budget, on_finished=finished,
+        )
+        failed = [record["key"] for record in records if record["exit_code"] != 0]
+        if failed:
+            raise RuntimeError(f"Fits failed for {failed}. See the configuration logs in {root / 'logs'}")
+
+    completed = {key: completed[key] for key in configurations}
     combined = completed if diagnostic else {**refs, **completed}
     _freeze(inventory_path, {
         "diagnostic": diagnostic, "new_fits": list(completed.values()),
@@ -330,13 +357,17 @@ def _fit_and_report(root: Path, reference, refs: dict, *, diagnostic: bool, repo
         root / REPORT_PATH,
         bootstrap_replicates=60 if diagnostic else REPORT_SETTINGS["bootstrap_replicates"],
         bootstrap_seed=REPORT_SETTINGS["bootstrap_seed"], diagnostic=diagnostic,
+        bootstrap_workers=cpu_budget,
         reference_summary=None if diagnostic else reference.root / RESULTS_PATH / "tables/metrics_summary.csv",
     )
     print(f"Validated report: {root / REPORT_PATH / 'report_manifest.json'}", flush=True)
 
 
-def _run_fit(root: Path, key, thread_env, threads, workers, folds, inner, trials, fold_hash, *, diagnostic):
+def _fit_job(root: Path, key, config_key, thread_env, resources, folds, inner, trials, fold_hash, *, diagnostic):
+    from model_creation.config_scheduler import ConfigJob
+
     outcome, family, arm = key
+    threads, workers = resources["threads_per_model"], resources["max_workers"]
     command = [sys.executable, "-B", "-m", "model_creation.step_07_train_evaluate",
                "--outcome", outcome, "--branch", "non_windowed", "--feature_set", arm, "--model_type", family,
                "--cohort-scope", "main_shared", "--validation-scheme", "nested_cv",
@@ -345,20 +376,14 @@ def _run_fit(root: Path, key, thread_env, threads, workers, folds, inner, trials
                "--repeats", "1", "--resume"]
     if diagnostic:
         command.append("--diagnostic")
-    logs = root / "logs"
-    logs.mkdir(exist_ok=True)
-    log = logs / f"{outcome}-{family}-{arm}.log"
-    reservation = threads + workers + 1 if family == "ebm" else threads * workers
+    log = root / "logs" / f"{outcome}-{family}-{arm}.log"
+    reservation = resources["cpu_reservation"]
     history = model_dir(root / RESULTS_PATH, *key) / "artifacts/trials"
     environment = {**os.environ, **thread_env, "AKI_EXPECTED_FOLD_HASH": fold_hash,
                    "AKI_CONFIG_CPU_RESERVATION": str(reservation), "AKI_TRIAL_HISTORY_DIR": str(history)}
     if diagnostic:
         command = ["nice", "-n", "10", *command]
-    with log.open("a") as handle:
-        code = subprocess.run(command, cwd=PROJECT_ROOT, env=environment, stdout=handle,
-                              stderr=subprocess.STDOUT, check=False).returncode
-    if code:
-        raise RuntimeError(f"Fit {key} exited {code}. See {log}")
+    return ConfigJob(config_key, family, command, environment, PROJECT_ROOT, log, reservation)
 
 
 def _execution_identity(root: Path) -> dict:
@@ -389,6 +414,9 @@ def _require_smoke(root: Path) -> None:
 
 
 def _arguments(argv):
+    from runtime_resources import available_cpu_count
+
+    available_cpus = available_cpu_count()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("verify", "smoke", "prepare", "run", "report"))
     parser.add_argument("--reference-root", type=Path, default=DEFAULT_REFERENCE)
@@ -396,11 +424,17 @@ def _arguments(argv):
     parser.add_argument("--inventory", type=Path, default=DEFAULT_RAW.parent / "vitaldb-1.0.0.inventory.json")
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--clinical-root", type=Path, default=DEFAULT_CLINICAL)
-    parser.add_argument("--workers", type=int, default=2, help="workers for definitive native extraction")
+    parser.add_argument("--cpu-budget", type=int, default=available_cpus,
+                        help="CPU budget for fitting and reporting (default: all available CPUs)")
+    parser.add_argument("--workers", type=int, help="native extraction workers (default: the CPU budget)")
     parser.add_argument("--wait-for-priority", action="store_true", help="keep the run queued while protected work is pending")
     args = parser.parse_args(argv)
-    if args.workers < 1:
-        parser.error("--workers must be positive")
+    if not 1 <= args.cpu_budget <= available_cpus:
+        parser.error(f"--cpu-budget must be between 1 and {available_cpus} available CPUs")
+    if args.workers is None:
+        args.workers = args.cpu_budget
+    if not 1 <= args.workers <= args.cpu_budget:
+        parser.error("--workers must be positive and within the CPU budget")
     if args.wait_for_priority and args.stage != "run":
         parser.error("--wait-for-priority applies only to run")
     return args
@@ -450,7 +484,7 @@ def main(argv=None) -> int:
             probe, caseids = _probe_and_smoke_cases(reference, raw)
             _freeze(active / "control/sample.json", {"reader_probe_caseids": probe, "model_caseids": caseids})
             _prepare(active, reference, raw, workers=1, caseids=caseids)
-            _fit_and_report(active, reference, {}, diagnostic=True)
+            _fit_and_report(active, reference, {}, diagnostic=True, cpu_budget=args.cpu_budget)
         elif args.stage == "prepare":
             _require_smoke(root)
             _prepare(root, reference, raw, workers=args.workers)
@@ -481,7 +515,8 @@ def main(argv=None) -> int:
                     _prepare(root, reference, raw, workers=args.workers)
                 elif read_json(execution_path) != identity:
                     raise ValueError("The reporting checkout differs from the definitive fit identity")
-                _fit_and_report(root, reference, refs, diagnostic=False, report_only=args.stage == "report")
+                _fit_and_report(root, reference, refs, diagnostic=False, cpu_budget=args.cpu_budget,
+                                report_only=args.stage == "report")
     return 0
 
 
