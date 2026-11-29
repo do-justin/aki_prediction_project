@@ -143,16 +143,29 @@ def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monke
     assert sealed.metrics.n_source_operations.eq(4).all()
     monkeypatch.setattr(tables, "Study", lambda *_: None)
     monkeypatch.setattr(tables, "verify_baselines", lambda *_: {"predictions_equal": True, "fitting_metadata_equal": True})
-    table_3, table_sources = tables.performance_table(
+    baseline, _ = tables.performance_table(models, artifact_root=tmp_path, manuscript=True)
+    table_2, table_sources = tables.performance_table(
         models, artifact_root=tmp_path, manuscript=True, clinical_scores=sealed.metrics,
     )
-    assert set(table_sources.branch) == {"non_windowed"}
-    for _, outcome in table_3.groupby("Outcome", sort=False):
+    clinical_rows = table_2.Model.eq("Clinical score")
+    assert set(table_sources.branch) == {"non_windowed", "windowed"}
+    pd.testing.assert_frame_equal(table_2.loc[~clinical_rows].reset_index(drop=True), baseline)
+    for _, outcome in table_2.groupby("Outcome", sort=False):
         assert outcome.iloc[0].Model == "Clinical score"
         assert outcome.loc[outcome.Model.eq("Clinical score"), "Brier score"].eq("—").all()
-    word = document("Table 3")
-    assert tables.add_table_display(word, "Table 3", (table_3,), manuscript=True) == 2
+    word = document("Table 2")
+    assert tables.add_table_display(word, "Table 2", (table_2,), manuscript=True) == 1
     assert "Adapted SPARK index (9 components) (3/4)" in [cell.text for row in word.tables[0].rows for cell in row.cells]
+    previous = document("Table 2")
+    tables.add_table_display(previous, "Table 2", (baseline,), manuscript=True)
+    before, after = previous.tables[0], word.tables[0]
+    score_labels = set(table_2.loc[clinical_rows, "Input configuration"])
+    assert before._tbl.tblGrid.xml == after._tbl.tblGrid.xml
+    assert before._tbl.tblPr.xml == after._tbl.tblPr.xml
+    assert [row._tr.xml for row in before.rows] == [
+        row._tr.xml for row in after.rows
+        if row.cells[1].text != "Clinical score" and row.cells[2].text not in score_labels
+    ]
     curves = models["metrics"].assign(x=.1, y=.9, score=.6, prevalence=.5, operations=4, patients=4)
     fig, plotted = discrimination({"roc": curves}, "non_windowed", "roc", manuscript=True, asa_curve=sealed.asa_curves["roc"])
     pd.testing.assert_frame_equal(plotted.loc[plotted.model_type.eq("clinical_score"), sealed.asa_curves["roc"].columns]

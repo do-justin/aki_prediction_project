@@ -92,8 +92,8 @@ This uses the original manuscript display structure with the definitive amplitud
 
 To include clinical scores, add `--clinical-score-root` with the completed
 `vitaldb-clinical-comparators-v5` study root and choose a separate
-`--manuscript-output` directory for this layout. Table 3 adds clinical
-scores alongside whole-operation performance, and Figure 3 includes ASA.
+`--manuscript-output` directory for this layout. Table 2 includes clinical
+scores before the model rows for each outcome, and Figure 3 includes ASA.
 The standalone clinical score results and
 ASA precision–recall figure are in `companion/clinical_scores/` outside the
 selected supplemental book.

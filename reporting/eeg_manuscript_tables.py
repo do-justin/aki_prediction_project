@@ -48,7 +48,6 @@ COHORT_BANDS = (
 AGE_NOTE = "VitalDB ages recorded as >89 are counted as missing numeric age."
 CI_NOTE = "95% patient-cluster intervals are conditional on the saved outer-fold fits."
 CLINICAL_SCORE_GROUP = "Clinical score"
-CLINICAL_SCORE_TABLE_TITLE = "Clinical scores and whole-operation model performance"
 CLINICAL_SCORE_NOTE = (
     "Clinical score counts show scored/eligible operations (n/N). ASA physical status is preoperative. "
     "Adapted SPARK uses actual duration at operation end. Numeric Surgical Apgar Score uses operative "
@@ -193,7 +192,6 @@ def performance_table(study, *, artifact_root: Path, manuscript: bool = False,
     source = study["metrics"].set_index(["outcome", "model_type", "feature_set", "branch"], verify_integrity=True)
     baseline_study = Study(artifact_root, "main_shared")
     metrics = [key for metric in METRICS for key in (metric, f"{metric}_lower", f"{metric}_upper")]
-    branches = BRANCHES if clinical_scores is None else {"non_windowed": BRANCHES["non_windowed"]}
     if clinical_scores is not None:
         expected = {(outcome, score) for outcome, scores in OUTCOME_COMPARATORS.items() for score in scores}
         clinical = clinical_scores.set_index(["outcome", "comparator"], verify_integrity=True)
@@ -229,7 +227,7 @@ def performance_table(study, *, artifact_root: Path, manuscript: bool = False,
             if manuscript and not matched:
                 raise ValueError(f"The shared preoperative Table 2 row requires matching fits for {outcome}, {family}")
             for features, input_label in (MANUSCRIPT_INPUTS if manuscript else INPUT_CONFIGURATIONS).items():
-                for branch, branch_label in branches.items():
+                for branch, branch_label in BRANCHES.items():
                     key = (outcome, family, features, branch)
                     scores = source.loc[key]
                     full.append(dict(zip(source.index.names, key, strict=True), **scores.to_dict()))
@@ -329,19 +327,16 @@ def _table_1(doc, frame, *, manuscript):
     return 1
 
 
-def _performance_display(doc, label, frame, *, manuscript):
+def _table_2(doc, frame, *, manuscript):
     count = 0
-    has_clinical_scores = label == "Table 3"
-    displays = ((frame,) if manuscript and not has_clinical_scores
-                else (group for _, group in frame.groupby("Outcome", sort=False)))
+    displays = (frame,) if manuscript else (group for _, group in frame.groupby("Outcome", sort=False))
     for display in displays:
         if count:
-            title = CLINICAL_SCORE_TABLE_TITLE if has_clinical_scores else "Performance by input configuration"
-            heading(doc, f"{label}. {title} (continued)", page_break=True)
+            heading(doc, "Table 2. Performance by input configuration (continued)", page_break=True)
         table = add_table(doc, (.78, .67, 2.40, 1.07, 1.07, 1.07))
         row(table, frame.columns, header=True, compact=True)
         for (outcome, model), group in display.groupby(["Outcome", "Model"], sort=False):
-            if has_clinical_scores and model == CLINICAL_SCORE_GROUP:
+            if model == CLINICAL_SCORE_GROUP:
                 row(table, (outcome, CLINICAL_SCORE_GROUP, "", "", ""), band=True, merge=((1, 2),), compact=True)
                 for values in group.itertuples(index=False, name=None):
                     row(table, ("", "", *values[2:]), font_size=8.5, compact=True)
@@ -353,10 +348,10 @@ def _performance_display(doc, label, frame, *, manuscript):
                 bold = tuple(3+j for j, (value, top) in enumerate(zip(scores.iloc[i], best, strict=True)) if value == top)
                 row(table, shown, font_size=8.5, compact=True, bold_columns=bold)
         interval_note = "Estimates (95% CIs)." if manuscript else CI_NOTE
-        if has_clinical_scores:
-            interval_note = "Estimates (95% patient-cluster CIs). " + CLINICAL_SCORE_NOTE
         note(doc, interval_note + " Bold marks the highest AP and AUROC and lowest Brier score within each outcome and model. "
              + abbreviation_key(*MODEL_KEY, "AP", "AUROC"))
+        if display.Model.eq(CLINICAL_SCORE_GROUP).any():
+            note(doc, CLINICAL_SCORE_NOTE)
         count += 1
     return count
 
@@ -450,8 +445,8 @@ def add_table_display(doc, label, frames, *, manuscript: bool = False):
     """Append one numbered display below the caller's title and return the Word table count."""
     if label == "Table 1":
         return _table_1(doc, *frames, manuscript=manuscript)
-    if label in ("Table 2", "Table 3"):
-        return _performance_display(doc, label, *frames, manuscript=manuscript)
+    if label == "Table 2":
+        return _table_2(doc, *frames, manuscript=manuscript)
     if label == "Table S1":
         return _predictors(doc, *frames, manuscript=manuscript)
     if label == "Table S2":
