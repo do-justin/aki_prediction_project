@@ -155,38 +155,26 @@ def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monke
         assert outcome.loc[outcome.Model.eq("Clinical score"), "Brier score"].eq("—").all()
     word = document("Table 2")
     assert tables.add_table_display(word, "Table 2", (table_2,), manuscript=True) == 2
-    assert word.tables[0].rows[1].cells[0].text == "AKI"
-    assert word.tables[1].rows[1].cells[0].text == "ICU admission"
-    continued, = (paragraph for paragraph in word.paragraphs if paragraph.text.endswith("(continued)"))
-    assert continued.paragraph_format.page_break_before
-    previous = document("Table 2")
-    tables.add_table_display(previous, "Table 2", (baseline,), manuscript=True)
-    before = previous.tables[0]
+    assert [p.text for p in word.paragraphs[:2]] == [
+        "AKI  |  2/4 operations (50.0%)", "ICU admission  |  2/4 operations (50.0%)",
+    ]
     after_rows = [row for table in word.tables for row in table.rows[1:]]
     score_labels = set(table_2.loc[clinical_rows, "Input configuration"])
     assert score_labels == {"ASA-PS (4/4)", "Surgical Apgar Score (4/4)", "Adapted SPARK (3/4)"}
-    clinical_word_rows = [row for row in after_rows if row.cells[2].text in score_labels]
+    clinical_word_rows = [row for row in after_rows if row.cells[0].text.endswith(("*", "†", "‡"))]
     assert len(clinical_word_rows) == 5
-    assert [(row.cells[0].text, row.cells[1].text) for row in clinical_word_rows if row.cells[1].text] == [
-        ("AKI", "Clinical score"), ("ICU admission", "Clinical score")
-    ]
     for row in clinical_word_rows:
+        assert not row.cells[1].text and not row.cells[2].text
         assert "<w:shd " not in row._tr.xml and "<w:gridSpan " not in row._tr.xml
         assert not any(run.bold for cell in row.cells for paragraph in cell.paragraphs for run in paragraph.runs)
     for table in word.tables:
-        assert table._tbl.tblPr.xml == before._tbl.tblPr.xml
-        assert sum(column.width for column in table.columns) == pytest.approx(
-            sum(column.width for column in before.columns), abs=635,
-        )
-        assert table.columns[1].width > before.columns[1].width
+        assert [cell.text for cell in table.rows[0].cells[:3]] == ["Model or score", "Inputs", "Windowing"]
         assert "<w:tblHeader" in table.rows[0]._tr.xml
-
-    def formatted_cells(row):
-        return [(cell.text, [run.bold for paragraph in cell.paragraphs for run in paragraph.runs])
-                for cell in row.cells]
-
-    assert [formatted_cells(row) for row in before.rows[1:]] == [
-        formatted_cells(row) for row in after_rows if row.cells[2].text not in score_labels
+        first = next(i for i, row in enumerate(table.rows) if row.cells[0].text == "Logistic regression")
+        assert table.rows[first].cells[0]._tc is table.rows[first + 4].cells[0]._tc
+    assert [tuple(cell.text for cell in row.cells[3:]) for row in after_rows] == [
+        tuple(value.replace("\n", " ") for value in values)
+        for values in table_2[["AP", "AUROC", "Brier score"]].itertuples(index=False, name=None)
     ]
     curves = models["metrics"].assign(x=.1, y=.9, score=.6, prevalence=.5, operations=4, patients=4)
     fig, plotted = discrimination({"roc": curves}, "non_windowed", "roc", manuscript=True, asa_curve=sealed.asa_curves["roc"])
@@ -194,7 +182,7 @@ def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monke
                                   .reset_index(drop=True), sealed.asa_curves["roc"])
     assert sum("ASA-PS AUROC" in text.get_text() for ax in fig.axes for text in ax.texts) == 2
     assert [text.get_text() for text in fig.legends[0].texts] == [
-        "Preoperative", "Waveforms", "Combined", "ASA-PS", "Chance",
+        "Preoperative", "Whole-operation waveforms", "Combined", "ASA-PS", "Chance",
     ]
     assert "Logistic regression" in fig.axes[0].get_title(loc="left")
     assert "Explainable boosting machine" in fig.axes[2].get_title(loc="left")

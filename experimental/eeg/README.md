@@ -90,6 +90,13 @@ python -B -m reporting.eeg_study --artifact-root "$AKI_ARTIFACT_ROOT" \
 
 This uses the original manuscript display structure with the definitive amplitude-screened results. It writes the two Word and PDF books, standalone displays, plotted data, ablation comparisons, and the display manifest using saved fits and statistics.
 
+The display manifest lists three submission supplement files. The Word
+supplement reports predictor missingness in Table S1. Two aggregate CSVs supply
+the full ML performance grid and the paired comparisons, respectively. The
+second CSV includes the exploratory age and sex results. It also includes
+the matched clinical benchmarks and recorded-EBL sensitivity when clinical
+scores are supplied. Paired estimates in that CSV are candidate minus reference.
+
 To include clinical scores, add `--clinical-score-root` with the completed
 `vitaldb-clinical-comparators-v5` study root and choose a separate
 `--manuscript-output` directory for this layout. Table 2 includes clinical
@@ -97,6 +104,22 @@ scores before the model rows for each outcome, and Figure 3 includes ASA.
 The standalone clinical score results and
 ASA precision–recall figure are in `companion/clinical_scores/` outside the
 selected supplemental book.
+
+For exploratory subgroup review, the manuscript display manifest also supports
+an on-demand aggregate report from the verified held-out predictions:
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python -B -m reporting.eeg_subgroup_performance /path/to/display_manifest.json \
+  /path/to/Exploratory_Sex_and_Age_Performance.csv --workers 4
+```
+
+The report uses recorded sex and age under 65 versus 65 or older. It covers the
+whole-operation preoperative and combined models in both cohorts, with AP,
+AUROC, Brier score, mean predicted risk minus observed risk, and paired
+discrimination differences. Intervals use 5,000 patient-cluster draws within
+each subgroup. The export includes denominators and counts of unavailable
+subgroup values.
 
 Companion fold explanations export in separate processes. The default uses the available CPU allocation and budgets 1 GiB of available RAM per process. Each parallel worker uses one native compute thread. Set `AKI_REPORT_CPU_BUDGET` to lower the limit. To rebuild displays directly from validated saved fits and comparison tables, run the following command with the study paths set above. Use `--fold-workers 1` for a serial export.
 

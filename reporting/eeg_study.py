@@ -32,16 +32,18 @@ from model_creation.split_plan import merged_branch_path
 from reporting import publication_style as style
 from reporting.cohort_flow import CohortStage
 from reporting.display_dictionary import load_display_dictionary
-from reporting.eeg_clinical_scores import load_clinical_scores
+from reporting.eeg_clinical_scores import load_clinical_comparison_tables, load_clinical_scores
 from reporting.eeg_explanations import NUMERIC_FOLD_FILES
+from reporting.eeg_manuscript_data import write_supplementary_data
 from reporting.eeg_manuscript_figures import (
     CALIBRATION_INPUTS, MANUSCRIPT_CALIBRATION_INPUTS, channels as _channels, contrasts as _contrast,
     decision_curves as _dca, discrimination as _discrimination,
 )
 from reporting.eeg_manuscript_tables import (
     COHORT_SOURCES, PREDICTOR_DICTIONARIES, WAVEFORM_RATE_TRACKS, add_table_display, descriptive_tables,
-    performance_table, predictor_tables,
+    performance_table, predictor_missingness, predictor_tables,
 )
+from reporting.eeg_subgroup_performance import manuscript_subgroup_performance
 from reporting.figure_rendering import save_report_figure_bundle
 from reporting.manuscript_workspace.revise_publication import (
     CAPTIONS as ORIGINAL_CAPTIONS, FIGURE_TITLES, add_image, document, heading,
@@ -86,6 +88,8 @@ MANUSCRIPT_CAPTIONS = {
     **ORIGINAL_CAPTIONS,
     "Figure 2": "Combined (preoperative variables and five waveforms) minus matched preoperative-only performance. "
                 + ORIGINAL_CAPTIONS["Figure 2"].split(". ", 1)[1],
+    "Figure 3": "Pooled held-out predictions. Combined uses preoperative inputs and whole-operation features from "
+                "all five waveforms. AUROCs follow legend order. The dashed diagonal indicates chance.",
     "Figure 4": ORIGINAL_CAPTIONS["Figure 4"] + " EEG, electroencephalography.",
     "Figure S5": ORIGINAL_CAPTIONS["Figure S5"] + " EEG, electroencephalography.",
     "Figure S6": ORIGINAL_CAPTIONS["Figure S6"] + " EEG, electroencephalography.",
@@ -447,12 +451,13 @@ def _pdf_renderer():
 def _books(out, tables, *, pdf_renderer=None, captions=CAPTIONS, manuscript=False):
     pdf_renderer = pdf_renderer or _pdf_renderer()
     write_table = partial(add_table_display, manuscript=True) if manuscript else add_table_display
+    new_document = partial(document, font_family=style.FONT_FAMILY) if manuscript else document
     books = {}
     with tempfile.TemporaryDirectory(prefix="eeg-word-proofs-") as temporary:
         staging = Path(temporary)
         proof_sources = []
         for inventory, stem in ((MAIN, "Main_Figures_and_Tables"), (SUPPLEMENT, "Supplementary_Figures_and_Tables")):
-            doc = document(stem.replace("_", " "))
+            doc = new_document(stem.replace("_", " "))
             figure_labels, table_count = [], 0
             for index, label in enumerate(inventory):
                 title = f"{label}. {TITLES[label]}"
@@ -460,7 +465,7 @@ def _books(out, tables, *, pdf_renderer=None, captions=CAPTIONS, manuscript=Fals
                 if label in tables:
                     heading(doc, title, page_break=index > 0)
                     table_count += write_table(doc, label, tables[label])
-                    table_doc = document(title)
+                    table_doc = new_document(title)
                     heading(table_doc, title)
                     write_table(table_doc, label, tables[label])
                     proof_sources.append(staging / f"{file_stem}.docx")
@@ -719,12 +724,17 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
     raw = get_raw_dir(Path(__file__).resolve().parents[1])
     table_1, table_s2 = descriptive_tables(studies, processed, attrition)
     clinical = load_clinical_scores(clinical_score_root, shared) if clinical_score_root is not None else None
+    benchmarks = load_clinical_comparison_tables(clinical_score_root, studies, clinical.source) if clinical else None
     table_2, performance = performance_table(
         shared, artifact_root=artifact_root, manuscript=manuscript,
         clinical_scores=clinical.metrics if clinical is not None else None,
     )
     table_s1 = predictor_tables(shared, extractor_version=protocol["versions"]["pycatch22"], raw=raw,
                                 eeg_protocol=protocol["protocol"], sampling=waveform_sampling, manuscript=manuscript)
+    if manuscript:
+        predictors, channels, descriptors = table_s1
+        predictors, missing = predictor_missingness(studies, predictors)
+        table_s1 = (predictors, channels, descriptors, missing)
     tables = {"Table 1": (table_1,), "Table 2": (table_2,), "Table S1": table_s1, "Table S2": (table_s2,)}
     output.mkdir(parents=True, exist_ok=True)
     if not manuscript:
@@ -732,6 +742,9 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
         fold_caches = _published_fold_cache(output, fold_fingerprint)
     with tempfile.TemporaryDirectory(prefix=".building-", dir=output) as work, style.style_context():
         out = Path(work)
+        if manuscript:
+            subgroups = manuscript_subgroup_performance(studies, processed / COHORT_SOURCES[0])
+            supplement_data = write_supplementary_data(out, studies, attrition, benchmarks, subgroups=subgroups)
         for label, frames in tables.items():
             for index, frame in enumerate(frames):
                 suffix = f"_{index + 1}" if len(frames) > 1 else ""
@@ -762,7 +775,8 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
             captions["Figure 3"] = (
                 "Receiver operating characteristic curves from pooled held-out predictions for whole-operation models. "
                 "AUROC values follow the order of the three model inputs in the legend. Combined uses preoperative "
-                "inputs and all five waveforms. The dash-dot ASA-PS curve uses the full shared cohort for each outcome "
+                "inputs and whole-operation features from all five waveforms. The dash-dot ASA-PS curve uses the "
+                "full shared cohort for each outcome "
                 "and its AUROC is shown in the left panel. ASA-PS, American Society of Anesthesiologists physical "
                 "status. The dashed diagonal indicates chance."
             )
@@ -822,11 +836,14 @@ def build_report(artifact_root: Path, processed: Path, *, fold_workers: int | No
                   "files_sha256": {str(path.relative_to(out)): file_sha256(path) for path in sorted(out.rglob("*")) if path.is_file()}}
         if manuscript:
             ledger["captions"] = captions
+            ledger["submission_supplement"] = {"document": "Supplementary_Figures_and_Tables.docx",
+                                               "data": supplement_data}
             ledger["amplitude_confirmation"] = {"file": str(confirmation), "sha256": file_sha256(confirmation)}
             ledger["descriptive_sources"][str(clinical_source)] = file_sha256(clinical_source)
             ledger["rendering_sources_sha256"] = {
                 f"reporting/{name}": file_sha256(Path(__file__).with_name(name)) for name in (
-                    "eeg_study.py", "eeg_manuscript_figures.py", "eeg_manuscript_tables.py", "eeg_manuscript_explanations.py",
+                    "eeg_study.py", "eeg_manuscript_figures.py", "eeg_manuscript_tables.py",
+                    "eeg_manuscript_explanations.py", "eeg_manuscript_data.py", "eeg_subgroup_performance.py",
                 )
             }
             if clinical is not None:

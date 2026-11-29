@@ -118,7 +118,7 @@ def export_figure(fig, stem: Path, *, png_only=False, **savefig_kwargs):
     return list(formats)
 
 
-def apply_document_style(document, *, body_size=None):
+def apply_document_style(document, *, body_size=None, font_family=None):
     """Resolve Word's themed headings explicitly without changing bold data runs."""
     from docx.shared import Pt, RGBColor
     sizes = STYLE['word']
@@ -126,7 +126,7 @@ def apply_document_style(document, *, body_size=None):
                       ('Heading 1', 'heading_1_pt'), ('Heading 2', 'heading_2_pt'),
                       ('Heading 3', 'heading_3_pt'), ('Caption', 'caption_pt')]:
         style = document.styles[name]
-        style.font.name = WORD_FONT
+        style.font.name = font_family or WORD_FONT
         style.font.size = Pt(body_size if name == 'Normal' and body_size is not None else sizes[key])
         style.font.color.rgb = RGBColor.from_string(color('ink').lstrip('#'))
         # Word theme attributes otherwise override explicit Arial in some templates.

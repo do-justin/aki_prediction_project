@@ -118,3 +118,29 @@ def load_clinical_scores(root: Path, shared: dict) -> ClinicalScoreDisplays:
         {"evaluation_manifest": str(manifest_path), "evaluation_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
          "metrics_sha256": hashes["metrics.csv"], "scores_sha256": score_sha, "supplement_sha256": hashes[suffix]},
     )
+
+
+def load_clinical_comparison_tables(root: Path, studies, source):
+    """Read the aggregate benchmark results bound to both selected EEG cohorts."""
+    root = root.resolve()
+    path = _verified_file(root, "evaluation_manifest.json", source["evaluation_manifest_sha256"])
+    manifest = json.loads(path.read_text())
+    for scope, study in studies.items():
+        evaluation = manifest["scopes"][scope]
+        saved = evaluation["source"]
+        roster = study["manifest"]["branch_rosters"]["non_windowed"]
+        if (evaluation["status"] != "evaluated"
+                or saved["run_manifest_sha256"] != file_sha256(study["manifest_path"])
+                or saved["comparison_inventory_sha256"] != file_sha256(study["tables"] / "comparison_inventory.json")
+                or saved["selected_case_hash"] != roster["selected_case_hash"]):
+            raise ValueError(f"Clinical benchmark sources disagree with the selected EEG study: {scope}")
+
+    results = {}
+    for analysis, prefix in (("clinical_matched", ""), ("sas_recorded_ebl", "sas_recorded_ebl_")):
+        names = tuple(prefix + suffix for suffix in ("metrics.csv", "paired_comparisons.csv", "matched_coverage.csv"))
+        hashes = manifest["artifacts"]
+        if prefix and not any(name in hashes for name in names):
+            continue
+        results[analysis] = tuple(pd.read_csv(_verified_file(root, name, hashes[name]), float_precision="round_trip")
+                                  for name in names)
+    return results

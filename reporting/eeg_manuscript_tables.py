@@ -3,12 +3,17 @@
 from importlib.metadata import version
 from pathlib import Path
 
+from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Pt, RGBColor
 import joblib
 import numpy as np
 import pandas as pd
 
+from reporting.display_dictionary import load_display_dictionary
+from reporting.missingness_table import compute_missingness_table
 from reporting.manuscript_workspace.revise_publication import (
     MODEL_KEY, OUTCOME_KEY, abbreviation_key, add_frame, add_table, heading, note, row,
 )
@@ -28,6 +33,11 @@ PREDICTOR_DICTIONARIES = ("clinical_parameters.csv", "lab_parameters.csv")
 NATIVE_WAVEFORM_SOURCE = "physionet-vitaldb-1.0.0-native"
 WAVEFORM_RATE_TRACKS = (*[spec[1].split(";", 1)[0] for spec in CHANNEL_SPECS.values()], EEG_WAVEFORM)
 WAVEFORM_RATE_LABELS = ("ECG", "PPG", "CO₂", "airway pressure", "EEG")
+MISSINGNESS_COHORTS = {"main_shared": "Shared", "icu_waveform_sensitivity": "Broader ICU"}
+WAVEFORM_PREFIXES = {
+    "SNUADC_ECG_II_": "ECG", "SNUADC_PLETH_": "PPG", "Primus_CO2_": "CO₂",
+    "Primus_AWP_": "Airway pressure", "BIS_EEG1_WAV_": "EEG",
+}
 INPUT_CONFIGURATIONS = {
     "preop_only": "Preoperative only",
     "original_four_waveforms": "Four waveforms",
@@ -240,7 +250,13 @@ def performance_table(study, *, artifact_root: Path, manuscript: bool = False,
                         **{name: f"{scores[metric]:.3f}\n({scores[metric+'_lower']:.3f}–{scores[metric+'_upper']:.3f})"
                            for metric, name in METRICS.items()},
                     })
-    return pd.DataFrame(displayed), pd.DataFrame(full)
+    display = pd.DataFrame(displayed)
+    if clinical_scores is not None:
+        display.attrs["outcome_incidence"] = {
+            label: tuple(int(clinical.loc[outcome, "asa"][key]) for key in ("n_events", "n_source_operations"))
+            for outcome, label in OUTCOMES.items()
+        }
+    return display, pd.DataFrame(full)
 
 
 def descriptor_table(extractor_version):
@@ -306,6 +322,79 @@ def predictor_tables(study, *, extractor_version, raw: Path, sampling, eeg_proto
     return clinical_predictor_table(fields, clinical, labs), channels, descriptors
 
 
+def predictor_missingness(studies, clinical):
+    """Count unusable feature values before fold-local model preprocessing."""
+    fields = clinical["Model input"].tolist()
+    identity = ("caseid", "subjectid")
+    predictor_columns = set((*identity, *fields))
+    dictionary = load_display_dictionary()
+    blocks = {}
+    for branch in BRANCHES:
+        path = studies["main_shared"]["matrix_paths"][branch]
+        matrix = pd.read_csv(path, usecols=lambda key: key in predictor_columns
+                             or key.startswith(tuple(WAVEFORM_PREFIXES)))
+        for scope, label in MISSINGNESS_COHORTS.items():
+            study = studies[scope]
+            if study["matrix_paths"][branch] != path:
+                raise ValueError(f"EEG cohorts do not share the same {branch} feature matrix.")
+            roster = Path(study["manifest"]["branch_rosters"][branch]["path"])
+            data = _restrict_to_roster(matrix, roster)
+            blocks[branch, label] = compute_missingness_table(
+                data, dictionary, exclude_columns=identity,
+            ).set_index("feature_name")["missing_count"]
+
+    whole, windowed = (pd.concat({label: blocks[branch, label] for label in MISSINGNESS_COHORTS.values()},
+                                 axis=1) for branch in ("non_windowed", "windowed"))
+    preop = whole.loc[fields]
+    if not preop.equals(windowed.loc[fields]):
+        raise ValueError("Preoperative feature missingness differs across EEG extraction branches.")
+    clinical = clinical.join(preop, on="Model input")
+    clinical.attrs["missingness_denominators"] = {
+        label: studies[scope]["manifest"]["branch_rosters"]["non_windowed"]["operations"]
+        for scope, label in MISSINGNESS_COHORTS.items()
+    }
+    exceptions = []
+    for branch, counts in (("Whole-operation", whole), ("Windowed", windowed)):
+        wave = counts.drop(index=fields)
+        missing = wave[wave.gt(0).any(axis=1)]
+        for prefix, channel in WAVEFORM_PREFIXES.items():
+            channel_features = missing[missing.index.str.startswith(prefix)].copy()
+            names = channel_features.index.str.removeprefix(prefix)
+            channel_features["descriptor"] = names if branch == "Whole-operation" else names.str.rsplit("_", n=1).str[0]
+            for descriptor, group in channel_features.groupby("descriptor", sort=False):
+                values = group[preop.columns]
+                if branch == "Windowed" and len(values) == 4 and len(values.drop_duplicates()) == 1:
+                    title = ("Embedding-distance descriptor" if descriptor == "CO_Embed2_Dist_tau_d_expfit_meandiff"
+                             else descriptor)
+                    exceptions.append((branch, f"{channel} · {title} (all four aggregates)", *values.iloc[0]))
+                else:
+                    exceptions.extend((branch, f"{channel} · {key.removeprefix(prefix)}", *row_values)
+                                      for key, row_values in values.iterrows())
+    missing = pd.DataFrame(exceptions, columns=["Extraction", "Channel and feature", *preop.columns])
+    missing.attrs["complete_features"] = {
+        branch: int(counts.drop(index=fields).eq(0).all(axis=1).sum())
+        for branch, counts in (("whole-operation", whole), ("windowed", windowed))
+    }
+    return clinical, missing
+
+
+def _missing_label(n, total):
+    if n == 0:
+        return "0"
+    fraction = n / total
+    return f"{n:,} (<0.1%)" if fraction < .001 else f"{n:,} ({fraction:.1%})"
+
+
+def _compact_cell_margins(table):
+    margins = OxmlElement("w:tblCellMar")
+    for edge in ("left", "right"):
+        margin = OxmlElement(f"w:{edge}")
+        margin.set(qn("w:w"), "48")
+        margin.set(qn("w:type"), "dxa")
+        margins.append(margin)
+    table._tbl.tblPr.append(margins)
+
+
 def _table_1(doc, frame, *, manuscript):
     table = add_table(doc, (3.518, 2.228, 1.524) if manuscript else (3.43, 2.16, 1.47))
     row(table, frame.columns, header=True, compact=True)
@@ -328,9 +417,109 @@ def _table_1(doc, frame, *, manuscript):
     return 1
 
 
+def _best_display_cells(group):
+    scores = group[list(METRICS.values())].apply(lambda col: col.str.split("\n").str[0].astype(float))
+    best = (scores.AP.max(), scores.AUROC.max(), scores["Brier score"].min())
+    return [
+        tuple(3 + j for j, (value, top) in enumerate(zip(values, best, strict=True)) if value == top)
+        for values in scores.itertuples(index=False, name=None)
+    ]
+
+
+def _compact_clinical_performance(doc, frame):
+    names = {"LR": "Logistic regression", "XGBoost": "XGBoost", "EBM": "Explainable boosting machine"}
+    marks = {"ASA-PS": "*", "Surgical Apgar Score": "†", "Adapted SPARK": "‡"}
+    input_labels = {"Preoperative only": "Preoperative", "Waveforms only": "Waveforms",
+                    "Preoperative + waveforms": "Combined"}
+    windows = {"": "—", "whole-operation)": "Whole operation", "windowed)": "Windowed"}
+    coverage = {score: {} for score in marks}
+    for outcome, display in frame.groupby("Outcome", sort=False):
+        p = doc.add_paragraph()
+        p.paragraph_format.keep_with_next = True
+        p.paragraph_format.space_before = Pt(3)
+        p.paragraph_format.space_after = Pt(2)
+        p.add_run(outcome).bold = True
+        if outcome in frame.attrs.get("outcome_incidence", {}):
+            events, operations = frame.attrs["outcome_incidence"][outcome]
+            p.add_run(f"  |  {events:,}/{operations:,} operations ({events / operations:.1%})").font.color.rgb = (
+                RGBColor.from_string("505B62")
+            )
+
+        table = add_table(doc, (1.38, .86, 1.0, 1.27, 1.27, 1.28))
+        _compact_cell_margins(table)
+        row(table, ("Model or score", "Inputs", "Windowing", *METRICS.values()), header=True, compact=True)
+        for model, group in display.groupby("Model", sort=False):
+            clinical = model == CLINICAL_SCORE_GROUP
+            bold = [()] * len(group) if clinical else _best_display_cells(group)
+            first = len(table.rows)
+            for i, (values, bold_columns) in enumerate(zip(group.itertuples(index=False, name=None), bold, strict=True)):
+                _, _, inputs, *metrics = values
+                label, _, suffix = inputs.partition(" (")
+                metrics = [value.replace("\n", " ") for value in metrics]
+                if clinical:
+                    coverage[label][outcome] = suffix.removesuffix(")")
+                    row(table, (label, "", "", *metrics), compact=True, font_size=8.5)
+                    table.rows[-1].cells[0].paragraphs[0].add_run(marks[label]).font.superscript = True
+                else:
+                    row(table, (names[model] if i == 0 else "", input_labels[label], windows[suffix], *metrics),
+                        compact=True, font_size=8.5)
+                    for column in bold_columns:
+                        p = table.rows[-1].cells[column].paragraphs[0]
+                        estimate, _, interval = p.text.partition(" ")
+                        p.runs[0].text = estimate
+                        p.runs[0].bold = True
+                        p.add_run(f" {interval}").font.size = Pt(8.5)
+            if not clinical:
+                merged = table.rows[first].cells[0].merge(table.rows[-1].cells[0])
+                merged.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                merged.text = names[model]
+                p = merged.paragraphs[0]
+                p.paragraph_format.space_before = Pt(0)
+                p.paragraph_format.space_after = Pt(0)
+                p.paragraph_format.line_spacing = Pt(9.6)
+                p.runs[0].font.size = Pt(8.5)
+                for cell in table.rows[first].cells:
+                    borders = OxmlElement("w:tcBorders")
+                    border = OxmlElement("w:top")
+                    for key, value in (("val", "single"), ("sz", "6"), ("color", "9CA5AB")):
+                        border.set(qn(f"w:{key}"), value)
+                    borders.append(border)
+                    cell._tc.get_or_add_tcPr().append(borders)
+        for index, table_row in enumerate(table.rows):
+            if index:
+                for cell in table_row.cells:
+                    cell.paragraphs[0].paragraph_format.line_spacing = Pt(11.5)
+                for cell in table_row.cells[2:]:
+                    for run in cell.paragraphs[0].runs:
+                        run.font.size = Pt(8)
+            for cell in table_row.cells[3:]:
+                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    notes = [
+        "Combined uses preoperative inputs and waveforms. Estimates (95% CIs). Bold marks the highest AP and AUROC "
+        "and lowest Brier score within each outcome and model. " + abbreviation_key(*OUTCOME_KEY, "AP", "AUROC"),
+        "Clinical scores use scorable operations. Model estimates use the full cohort. "
+        "See Supplementary Data 2 for matched comparisons.",
+    ]
+    for score, by_outcome in coverage.items():
+        values = list(dict.fromkeys(by_outcome.values()))
+        ratio = values[0] if len(values) == 1 else " | ".join(f"{outcome} {count}" for outcome, count in by_outcome.items())
+        label = abbreviation_key("ASA-PS") if score == "ASA-PS" else f"{score}."
+        detail = " Uses 9 of the original 11 components." if score == "Adapted SPARK" else ""
+        notes.append(f"{marks[score]} {label} Coverage was {ratio} operations.{detail}")
+    for text in notes:
+        p = note(doc, text)
+        p.paragraph_format.space_before = Pt(2)
+        p.paragraph_format.space_after = Pt(0)
+        p.runs[0].font.size = Pt(8.5)
+    return len(frame.Outcome.unique())
+
+
 def _table_2(doc, frame, *, manuscript):
     count = 0
     has_clinical_scores = frame.Model.eq(CLINICAL_SCORE_GROUP).any()
+    if manuscript and has_clinical_scores:
+        return _compact_clinical_performance(doc, frame)
     displays = ((frame,) if manuscript and not has_clinical_scores
                 else (group for _, group in frame.groupby("Outcome", sort=False)))
     widths = (.78, .88, 2.28, 1.02, 1.04, 1.06) if has_clinical_scores else (.78, .67, 2.40, 1.07, 1.07, 1.07)
@@ -342,12 +531,7 @@ def _table_2(doc, frame, *, manuscript):
         for (_, model), group in display.groupby(["Outcome", "Model"], sort=False):
             bold_columns = [()] * len(group)
             if model != CLINICAL_SCORE_GROUP:
-                scores = group[list(METRICS.values())].apply(lambda col: col.str.split("\n").str[0].astype(float))
-                best = (scores.AP.max(), scores.AUROC.max(), scores["Brier score"].min())
-                bold_columns = [
-                    tuple(3 + j for j, (value, top) in enumerate(zip(values, best, strict=True)) if value == top)
-                    for values in scores.itertuples(index=False, name=None)
-                ]
+                bold_columns = _best_display_cells(group)
             for i, (values, bold) in enumerate(zip(group.itertuples(index=False, name=None), bold_columns, strict=True)):
                 shown = values if i == 0 else ("", "", *values[2:])
                 row(table, shown, font_size=8.5, compact=True, bold_columns=bold)
@@ -371,21 +555,46 @@ def _rate_summary(rates, *, manuscript):
     return ", ".join(f"{rate} {'/'.join(labels)}" for rate, labels in groups.items())
 
 
-def _predictors(doc, clinical, channels, descriptors, *, manuscript):
-    table = add_table(doc, (1.46, 1.71, 1.81, 2.08))
-    row(table, ("Predictor", "Model input", "Unit or coding", "VitalDB clinical-table exceptions"),
-        band=True, compact=True)
+def _predictors(doc, clinical, channels, descriptors, missing=None, *, manuscript):
+    denominators = clinical.attrs.get("missingness_denominators")
+    if denominators:
+        table = add_table(doc, (1.38, 1.42, 2.32, .95, .99))
+        _compact_cell_margins(table)
+        row(table, ("Preoperative predictors", "Missing, n (%)"), merge=((0, 2), (3, 4)),
+            header=True, compact=True, font_size=8.5)
+        table.rows[-1].cells[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+        row(table, ("Predictor", "Model input", "Coding and source notes", *denominators),
+            header=True, compact=True, font_size=8.5)
+        for cell in table.rows[-1].cells[3:]:
+            cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    else:
+        table = add_table(doc, (1.46, 1.71, 1.81, 2.08))
+        row(table, ("Predictor", "Model input", "Unit or coding", "VitalDB clinical-table exceptions"),
+            band=True, compact=True)
     categorical = clinical["Type or unit"].str.startswith("Categorical.")
     for label, fields in (("Categorical preoperative predictors", clinical[categorical]),
                           ("Numeric preoperative predictors", clinical[~categorical])):
-        row(table, [label], band=True, merge=((0, 3),), compact=True)
-        for name, field, unit, source in fields.itertuples(index=False, name=None):
+        row(table, [label], band=True, merge=((0, 4 if denominators else 3),), compact=True)
+        for name, field, unit, source, *counts in fields.itertuples(index=False, name=None):
             if source == "VitalDB clinical table":
                 source = ""
             elif field in LABS:
                 source = f"Lab records ({LABS[field]})"
-            row(table, (name.removeprefix("Preoperative "), field,
-                        unit.removeprefix("Categorical. ").removeprefix("Continuous, "), source), compact=True)
+            name = name.removeprefix("Preoperative ")
+            unit = unit.removeprefix("Categorical. ").removeprefix("Continuous, ")
+            if denominators:
+                counts = [_missing_label(n, total) for n, total in zip(counts, denominators.values(), strict=True)]
+                row(table, (name, field, f"{unit}. {source}" if source else unit, *counts), compact=True, font_size=8.5)
+                for cell in table.rows[-1].cells[3:]:
+                    cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            else:
+                row(table, (name, field, unit, source), compact=True)
+    if denominators:
+        shared, broader = denominators.values()
+        note(doc, f"Pre-imputation missing counts use {shared:,} shared and {broader:,} broader ICU operations. "
+             "Preoperative counts are identical for whole-operation and windowed models.")
+        table = add_table(doc, (1.46, 1.71, 1.81, 2.08))
+        _compact_cell_margins(table)
     row(table, ["Waveform sources and preprocessing"], band=True, merge=((0, 3),), compact=True)
     eeg_protocol = channels.attrs.get("eeg_protocol")
     native = channels.attrs.get("waveform_source") == NATIVE_WAVEFORM_SOURCE
@@ -433,6 +642,17 @@ def _predictors(doc, clinical, channels, descriptors, *, manuscript):
     row(table, [f"Window stride is {stride_note}. "
                 "Single-window SD is missing. Undefined descriptors propagate to aggregates."],
         merge=((0, 3),), compact=True)
+    if missing is not None:
+        row(table, ["Waveform feature missingness"], band=True, merge=((0, 3),), compact=True)
+        if not missing.empty:
+            row(table, ("Feature or descriptor", *denominators), band=True, merge=((0, 1),), compact=True)
+            for branch, label, *counts in missing.itertuples(index=False, name=None):
+                values = [_missing_label(n, total) for n, total in zip(counts, denominators.values(), strict=True)]
+                row(table, (f"{branch} {label}", *values), merge=((0, 1),), compact=True, font_size=8.5)
+        features = " and ".join(f"{n} {branch}" for branch, n in missing.attrs["complete_features"].items())
+        row(table, [f"{features} waveform features had no missing values in either cohort. "
+                    "Four windowed aggregates are mean, SD, minimum, and maximum."],
+            merge=((0, 3),), compact=True)
     row(table, ["Catch24 descriptors"], band=True, merge=((0, 3),), compact=not manuscript)
     row(table, ("Canonical descriptor", "Description"), band=True, merge=((0, 1), (2, 3)), compact=not manuscript)
     for name, description in descriptors[["Catch24 descriptor", "Description"]].itertuples(index=False, name=None):
@@ -442,7 +662,7 @@ def _predictors(doc, clinical, channels, descriptors, *, manuscript):
          f"{descriptors.attrs['pycatch22_version']} build. Catch22 descriptors use internally standardized signals.")
     note(doc, "EEG, electroencephalography. SQI, signal quality index. "
          + abbreviation_key("ALT", "ASA-PS", "AST", "aPTT", "CKD-EPI", "PaCO₂", "PaO₂", "PT", "SD", "SpO₂"))
-    return 1
+    return 2 if denominators else 1
 
 
 def add_table_display(doc, label, frames, *, manuscript: bool = False):

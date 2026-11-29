@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from matplotlib.text import Text
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 import pandas as pd
@@ -24,6 +23,11 @@ CHANNELS = {"ecg_only": "ECG", "pleth_only": "PPG", "co2_only": "CO₂", "awp_on
             "eeg_only": "EEG", "original_four_waveforms": "All four", "all_five_waveforms": "All five"}
 CALIBRATION_INPUTS = (EEG_CORE[0], *EEG_CORE[-2:])
 MANUSCRIPT_INPUTS = ("preop_only", "all_five_waveforms", "preop_and_all_five")
+MANUSCRIPT_ROC_LABELS = {
+    "preop_only": "Preoperative",
+    "all_five_waveforms": "Whole-operation waveforms",
+    "preop_and_all_five": "Combined",
+}
 MANUSCRIPT_CALIBRATION_INPUTS = (MANUSCRIPT_INPUTS[0], MANUSCRIPT_INPUTS[2])
 MANUSCRIPT_INPUT_KEYS = dict(zip(MANUSCRIPT_INPUTS, ORIGINAL_INPUTS, strict=True))
 MANUSCRIPT_CHANNELS = {key: label for key, label in CHANNELS.items() if key != "original_four_waveforms"}
@@ -62,7 +66,9 @@ def _input_legend(fig, inputs, *references, columns=None, manuscript=False, labe
     columns = columns or len(handles)
     # Matplotlib lays out legend handles by column. Read across rows in score order.
     ordered = [handle for col in range(columns) for handle in handles[col::columns]]
-    fig.legend(handles=ordered, loc="outside lower center", ncols=columns, frameon=False if manuscript else None)
+    fig.legend(handles=ordered, loc="outside lower center", ncols=columns,
+               frameon=False if manuscript else None, columnspacing=1.2 if manuscript else None,
+               fontsize=style.STYLE["figure"]["legend_pt"] if manuscript else None)
 
 
 def _pairs(frame, pairs):
@@ -129,11 +135,8 @@ def discrimination(curves, branch, kind, *, manuscript=False, asa_curve: pd.Data
     if asa_by_outcome:
         references.insert(0, Line2D([0], [0], **ASA_LINE, label="ASA-PS"))
         selected = pd.concat([selected, asa_curve], ignore_index=True)
-    labels = dict(zip(inputs, ("Preoperative", "Waveforms", "Combined"), strict=True)) if clinical_roc else None
+    labels = MANUSCRIPT_ROC_LABELS if manuscript and kind == "roc" else None
     _input_legend(fig, inputs, *references, columns=5 if clinical_roc else 3, manuscript=manuscript, labels=labels)
-    if clinical_roc:
-        for text in fig.findobj(match=Text):
-            text.set_fontfamily(["Times New Roman", "Liberation Serif"])
     return fig, selected
 
 

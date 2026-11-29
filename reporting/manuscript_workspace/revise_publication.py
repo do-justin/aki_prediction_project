@@ -155,13 +155,13 @@ def select_tables(frozen, revised, name, family_field, family_name):
     return pd.concat([unchanged, replacement], ignore_index=True)
 
 
-def document(title):
+def document(title, *, font_family=None):
     doc = Document()
     section = doc.sections[0]
     section.page_width, section.page_height = Inches(8.5), Inches(11)
     section.top_margin, section.bottom_margin = Inches(.56), Inches(.57)
     section.left_margin, section.right_margin = Inches(.72), Inches(.72)
-    style.apply_document_style(doc, body_size=10)
+    style.apply_document_style(doc, body_size=10, font_family=font_family)
     doc.styles["Normal"].paragraph_format.space_after = Pt(4)
     doc.core_properties.title = title
     return doc
