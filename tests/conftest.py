@@ -45,6 +45,7 @@ def pytest_configure(config):
         "CASE_LIMIT", "HPO_TRIALS", "SMOKE_OUTCOMES",
         "AKI_VITALDB_INVENTORY", "AKI_STUDY_PROFILE", "AKI_EEG_QC_PROTOCOL",
         "AKI_EEG_TRACK_CATALOG", "AKI_EEG_W4_REFERENCE",
+        "AKI_MONITOR_NUMERIC", "AKI_REQUIRE_FROZEN_SPLITS",
     ):
         environment.delenv(name, raising=False)
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
