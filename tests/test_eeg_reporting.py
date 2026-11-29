@@ -155,7 +155,7 @@ def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monke
         assert outcome.loc[outcome.Model.eq("Clinical score"), "Brier score"].eq("—").all()
     word = document("Table 2")
     assert tables.add_table_display(word, "Table 2", (table_2,), manuscript=True) == 1
-    assert "Adapted SPARK index (9 components) (3/4)" in [cell.text for row in word.tables[0].rows for cell in row.cells]
+    assert "Adapted SPARK index (3/4)" in [cell.text for row in word.tables[0].rows for cell in row.cells]
     previous = document("Table 2")
     tables.add_table_display(previous, "Table 2", (baseline,), manuscript=True)
     before, after = previous.tables[0], word.tables[0]

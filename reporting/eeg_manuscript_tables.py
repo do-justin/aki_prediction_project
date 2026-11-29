@@ -9,7 +9,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from reporting.clinical_comparators import COMPARATORS as CLINICAL_SCORE_LABELS
+from reporting.clinical_comparators import COMPARATORS
 from reporting.manuscript_workspace.revise_publication import (
     MODEL_KEY, OUTCOME_KEY, abbreviation_key, add_frame, add_table, heading, note, row,
 )
@@ -48,6 +48,7 @@ COHORT_BANDS = (
 AGE_NOTE = "VitalDB ages recorded as >89 are counted as missing numeric age."
 CI_NOTE = "95% patient-cluster intervals are conditional on the saved outer-fold fits."
 CLINICAL_SCORE_GROUP = "Clinical score"
+CLINICAL_SCORE_LABELS = {**COMPARATORS, "spark": "Adapted SPARK index"}
 CLINICAL_SCORE_NOTE = (
     "Clinical score counts show scored/eligible operations (n/N). ASA physical status is preoperative. "
     "Adapted SPARK uses actual duration at operation end. Numeric Surgical Apgar Score uses operative "
