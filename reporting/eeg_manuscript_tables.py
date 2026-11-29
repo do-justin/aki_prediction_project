@@ -330,11 +330,14 @@ def _table_1(doc, frame, *, manuscript):
 
 def _table_2(doc, frame, *, manuscript):
     count = 0
-    displays = (frame,) if manuscript else (group for _, group in frame.groupby("Outcome", sort=False))
+    has_clinical_scores = frame.Model.eq(CLINICAL_SCORE_GROUP).any()
+    displays = ((frame,) if manuscript and not has_clinical_scores
+                else (group for _, group in frame.groupby("Outcome", sort=False)))
+    widths = (.78, .88, 2.28, 1.02, 1.04, 1.06) if has_clinical_scores else (.78, .67, 2.40, 1.07, 1.07, 1.07)
     for display in displays:
         if count:
             heading(doc, "Table 2. Performance by input configuration (continued)", page_break=True)
-        table = add_table(doc, (.78, .67, 2.40, 1.07, 1.07, 1.07))
+        table = add_table(doc, widths)
         row(table, frame.columns, header=True, compact=True)
         for (_, model), group in display.groupby(["Outcome", "Model"], sort=False):
             bold_columns = [()] * len(group)

@@ -154,13 +154,18 @@ def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monke
         assert outcome.iloc[0].Model == "Clinical score"
         assert outcome.loc[outcome.Model.eq("Clinical score"), "Brier score"].eq("—").all()
     word = document("Table 2")
-    assert tables.add_table_display(word, "Table 2", (table_2,), manuscript=True) == 1
+    assert tables.add_table_display(word, "Table 2", (table_2,), manuscript=True) == 2
+    assert word.tables[0].rows[1].cells[0].text == "AKI"
+    assert word.tables[1].rows[1].cells[0].text == "ICU admission"
+    continued, = (paragraph for paragraph in word.paragraphs if paragraph.text.endswith("(continued)"))
+    assert continued.paragraph_format.page_break_before
     previous = document("Table 2")
     tables.add_table_display(previous, "Table 2", (baseline,), manuscript=True)
-    before, after = previous.tables[0], word.tables[0]
+    before = previous.tables[0]
+    after_rows = [row for table in word.tables for row in table.rows[1:]]
     score_labels = set(table_2.loc[clinical_rows, "Input configuration"])
     assert score_labels == {"ASA-PS (4/4)", "Surgical Apgar Score (4/4)", "Adapted SPARK (3/4)"}
-    clinical_word_rows = [row for row in after.rows if row.cells[2].text in score_labels]
+    clinical_word_rows = [row for row in after_rows if row.cells[2].text in score_labels]
     assert len(clinical_word_rows) == 5
     assert [(row.cells[0].text, row.cells[1].text) for row in clinical_word_rows if row.cells[1].text] == [
         ("AKI", "Clinical score"), ("ICU admission", "Clinical score")
@@ -168,10 +173,20 @@ def test_clinical_scores_bind_table_and_roc_to_verified_eeg_rows(tmp_path, monke
     for row in clinical_word_rows:
         assert "<w:shd " not in row._tr.xml and "<w:gridSpan " not in row._tr.xml
         assert not any(run.bold for cell in row.cells for paragraph in cell.paragraphs for run in paragraph.runs)
-    assert before._tbl.tblGrid.xml == after._tbl.tblGrid.xml
-    assert before._tbl.tblPr.xml == after._tbl.tblPr.xml
-    assert [row._tr.xml for row in before.rows] == [
-        row._tr.xml for row in after.rows if row.cells[2].text not in score_labels
+    for table in word.tables:
+        assert table._tbl.tblPr.xml == before._tbl.tblPr.xml
+        assert sum(column.width for column in table.columns) == pytest.approx(
+            sum(column.width for column in before.columns), abs=635,
+        )
+        assert table.columns[1].width > before.columns[1].width
+        assert "<w:tblHeader" in table.rows[0]._tr.xml
+
+    def formatted_cells(row):
+        return [(cell.text, [run.bold for paragraph in cell.paragraphs for run in paragraph.runs])
+                for cell in row.cells]
+
+    assert [formatted_cells(row) for row in before.rows[1:]] == [
+        formatted_cells(row) for row in after_rows if row.cells[2].text not in score_labels
     ]
     curves = models["metrics"].assign(x=.1, y=.9, score=.6, prevalence=.5, operations=4, patients=4)
     fig, plotted = discrimination({"roc": curves}, "non_windowed", "roc", manuscript=True, asa_curve=sealed.asa_curves["roc"])
