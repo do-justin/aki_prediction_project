@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from reporting.manuscript_workspace.revise_publication import add_table, document, heading, note, row
+from reporting.manuscript_workspace.revision_data import FAMILIES
 
 
 COMPARATORS = {
@@ -16,7 +17,6 @@ COMPARATORS = {
 }
 OUTCOMES = {"any_aki": "Any AKI", "icu_admission": "ICU admission"}
 SCOPES = {"main_shared": "Shared cohort", "icu_waveform_sensitivity": "Broader ICU sensitivity cohort"}
-FAMILIES = {"lr": "LR", "xgb": "XGBoost", "ebm": "EBM"}
 INPUTS = {
     "preop_only": "Preoperative",
     "all_five_waveforms": "Five waveforms",
@@ -121,7 +121,7 @@ def _estimate(value: float, lower: float, upper: float, *, signed: bool = False)
 def _model_display(measurement) -> tuple[str, str]:
     if measurement.model_type == "clinical_score":
         return "Clinical score", "—"
-    return FAMILIES[measurement.model_type], INPUTS[measurement.feature_set]
+    return FAMILIES[measurement.model_type][0], INPUTS[measurement.feature_set]
 
 
 def _discrimination_table(doc, measurements: pd.DataFrame, deltas: pd.DataFrame) -> None:

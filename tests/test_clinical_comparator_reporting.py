@@ -29,13 +29,13 @@ def primary_reports(tmp_path):
         metrics += [
             {**panel, **estimates, **fixed_metrics, "model_type": "clinical_score",
              "feature_set": comparator, "threshold_policy": policy},
-            {**panel, **estimates, **fixed_metrics, "model_type": "lr", "feature_set": "preop_and_all_five",
+            {**panel, **estimates, **fixed_metrics, "model_type": "logistic_regression", "feature_set": "preop_and_all_five",
              "threshold_policy": "fold_specific", "matched_minus_full_ap": 0.030, "matched_minus_full_auroc": -0.040},
         ]
         deltas += [
-            {**panel, "model_type": "lr", "feature_set": "preop_and_all_five",
+            {**panel, "model_type": "logistic_regression", "feature_set": "preop_and_all_five",
              "metric": "ap", "delta": 0.060, "ci_lower": -0.020, "ci_upper": 0.140},
-            {**panel, "model_type": "lr", "feature_set": "preop_and_all_five",
+            {**panel, "model_type": "logistic_regression", "feature_set": "preop_and_all_five",
              "metric": "auroc", "delta": 0.070, "ci_lower": 0.010, "ci_upper": 0.160},
         ]
     coverage.append({
@@ -61,6 +61,7 @@ def test_report_displays_paired_discrimination_and_only_applicable_operating_poi
         "AP (95% CI)", "Sensitivity", "AP (95% CI)", "Sensitivity", "AP (95% CI)", "Sensitivity", "Points",
     ]
     assert supplement.tables[4].cell(2, 4).text == "+0.060 (-0.020 to 0.140)"
+    assert supplement.tables[4].cell(2, 0).text == "LR"
     assert supplement.tables[4].cell(2, 5).text == "+0.070 (0.010 to 0.160)"
     assert supplement.tables[5].cell(1, 2).text == "0.500"
     assert len(supplement.tables[-1].rows) == 12

@@ -131,11 +131,11 @@ def test_supplement_renders_matched_and_unavailable_panels(tmp_path):
     pd.DataFrame([
         {**panel, **statistic, "model_type": "clinical_score", "feature_set": "asa",
          "threshold_policy": "asa_ge_3"},
-        {**panel, **statistic, "model_type": "lr", "feature_set": "preop_and_all_five",
+        {**panel, **statistic, "model_type": "xgboost", "feature_set": "preop_and_all_five",
          "threshold_policy": "saved_fold_local_median"},
     ]).to_csv(tmp_path / "metrics.csv", index=False)
     pd.DataFrame([{
-        **panel, "model_type": "lr", "feature_set": "preop_and_all_five",
+        **panel, "model_type": "xgboost", "feature_set": "preop_and_all_five",
         "metric": metric, "delta": 0.02, "ci_lower": -0.03, "ci_upper": 0.10,
     } for metric in ("ap", "auroc")]).to_csv(tmp_path / "paired_comparisons.csv", index=False)
     pd.DataFrame([
@@ -148,6 +148,7 @@ def test_supplement_renders_matched_and_unavailable_panels(tmp_path):
     docx, manuscript = write_supplement(tmp_path)
     document = Document(docx)
     assert len(document.tables) == 3
+    assert document.tables[0].rows[2].cells[0].text == "XGBoost"
     assert document.tables[0].rows[2].cells[4].text == "+0.020 (-0.030 to 0.100)"
     assert "62.5% coverage" in manuscript.read_text()
     assert "no scorable operations among 8 operations" in manuscript.read_text()
