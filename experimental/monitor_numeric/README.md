@@ -1,5 +1,9 @@
 # VitalDB monitor-numeric sensitivity analysis
 
+Both cohorts have validated saved results. For the branch map, draft files,
+and manuscript rebuild, start with the
+[manuscript handoff](../../.agent/workflows/manuscript-reorientation.md).
+
 This supplement compares preoperative predictors (P), whole-operation
 five-waveform Catch24 features (W), and 96 conventional monitor-numeric
 summaries (N). It uses the frozen main shared cohort of the native
@@ -63,7 +67,7 @@ Bootstrap workers evaluate slices of the same patient draws used by the serial
 reporter. Extraction checkpoints retain the same format and validation rules
 at every worker count.
 
-## Optional broader ICU cohort
+## Broader ICU cohort
 
 Use `--cohort-scope icu_waveform_sensitivity` for the frozen waveform-qualified
 ICU cohort of 5,012 operations from 4,852 patients. Operations with a valid
@@ -96,7 +100,5 @@ AP levels can differ across cohorts because ICU prevalence and case mix differ.
 
 ## Replay the completed studies
 
-The completed shared and broader runs were recorded at `d983b36` and
-`043781c`, respectively. Use those original checkouts for exact replay or
-resume under the existing study roots. The manuscript builder reads their
-validated saved predictions and reports directly.
+Use the original revisions in the [branch map](../../.agent/workflows/manuscript-reorientation.md#branches-and-run-status)
+for exact replay or resume under the recorded study roots.

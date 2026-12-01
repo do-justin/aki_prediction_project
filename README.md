@@ -8,7 +8,7 @@ mortality models.
 
 - [METHODS.md](METHODS.md): scientific definitions and validation protocol
 - [RESULTS.md](RESULTS.md): saved artifacts and reporting commands
-- [Current handoff](.agent/workflows/manuscript-reorientation.md): completed runs, open work and manuscript exports
+- [Start here for the current manuscript](.agent/workflows/manuscript-reorientation.md): branch map, saved drafts and replay
 - [AGENTS.md](AGENTS.md): repository working rules
 
 ## Active code
