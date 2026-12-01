@@ -17,7 +17,8 @@ Aeon.
 
 Open the smallest relevant document first.
 
-- `README.md`: current run commands and operational entrypoint
+- `.agent/workflows/manuscript-reorientation.md`: current manuscript status and saved drafts
+- `README.md`: run commands and operational entrypoint
 - `METHODS.md`: authoritative scientific definitions
 - `RESULTS.md`: artifact layout and paper outputs
 - `data_preparation/README.md`: ordered preprocessing stages
@@ -41,7 +42,8 @@ Open the smallest relevant document first.
 - Use the Conda environment in `environment.yml`.
 - The supported default is Linux x86_64 / Python 3.12 CPU. The old GPU profile
   in `environments/legacy-gpu.yml` is retained only as a reference.
-- Activate `aki_prediction_project` before running project commands.
+- Activate `aki_prediction_project_vitaldb_offline` for current Catch24 commands. Use
+  the recorded environment for exact replay of older studies.
 - Preserve validated environments when changing dependencies. Create a separate
   candidate; use `conda env update -f environment.yml --prune` only for disposable
   candidates. Follow the lock-refresh and fresh-rebuild procedure in `locks/README.md`.
@@ -99,7 +101,6 @@ Open the smallest relevant document first.
 
 ## Task-specific docs
 
-- `.agent/workflows/manuscript-reorientation.md`
 - `.agent/workflows/run-catch22-pipeline.md`
 - `.agent/workflows/check-catch22-leakage.md`
 - `.agent/workflows/summarize-catch22-change.md`

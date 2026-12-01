@@ -16,6 +16,10 @@ drafts are stored separately.
 | Broader ICU monitor numerics | `codex/vitaldb-monitor-numeric-broader-icu` at `043781c` | Complete. Exact replay uses this revision and the broader study root. |
 | Manuscript integration | `codex/vitaldb-physiologic-manuscript` | Includes the EEG baseline, both replay revisions, and the combined saved-result exporter. The final Table 2 layout and manuscript wording are editorial work in progress. |
 
+The EEG and clinical branch tips above are the saved local revisions. If the
+remote EEG branch points to an earlier commit, recover `ee0e12c` from this
+integration branch or the checkpoint bundle.
+
 The shared cohort has 3,156 operations from 3,050 patients, with 174 AKI
 events and 757 ICU admissions. The broader ICU cohort has 5,012 operations
 from 4,852 patients, with 940 ICU admissions. The four monitor-numeric
@@ -49,7 +53,8 @@ Look under `results/catch22/` inside the EEG study for these outputs:
   ASA-PS exploration, its replay script, and Table 2 layout proofs. Start
   with **`Table_2_consistent_input_labels_proof.docx`** or its PDF. It lists
   each input combination directly, pairs both waveform summaries under a
-  shared label, and fits the 35 baseline and 12 new rows on one page. The
+  shared label, and fits the 35 baseline and 12 new rows on one page. The earlier
+  `Table_2_windowing_and_sensitivity_proof` used a separate paired AP panel. The
   procedure and ASA-PS exploration is a standalone file.
 
 The checkpoint at

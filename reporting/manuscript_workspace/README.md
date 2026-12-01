@@ -1,8 +1,14 @@
 # Manuscript workspace code
 
-## Revised Word books
+For the current five-waveform Word and PDF package, use the
+[EEG saved-result exporter](../../experimental/eeg/README.md#add-the-monitor-numeric-sensitivity-analysis)
+with LibreOffice Writer. Start with the
+[manuscript handoff](../../.agent/workflows/manuscript-reorientation.md) to
+locate the saved package and editorial proofs.
 
-Run from the repository in `aki_prediction_project`. Set `workspace` to the
+## Historical four-waveform Word books
+
+Use the recorded four-waveform checkout and its `aki_prediction_project` replay environment. Set `workspace` to the
 unpacked November 4 workspace, `study_root` to the directory containing study
 runs, and `main_display_docx` to the original author file
 `Main_Figures_and_Tables (2).docx`. Use fresh directories for `assets` and

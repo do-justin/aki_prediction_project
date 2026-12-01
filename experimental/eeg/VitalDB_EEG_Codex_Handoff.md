@@ -2,6 +2,10 @@
 
 **Prepared for Justin Do | November 25, 2026, America/Los_Angeles**
 
+This is the original planning record. For the completed native study,
+clinical benchmarks, and current manuscript workflow, use the
+[current handoff](../../.agent/workflows/manuscript-reorientation.md).
+
 **Purpose:** Implement and execute a separate EEG proof-of-concept study while preserving the current Journal of Medical Systems manuscript and its complete reproduction path.
 
 This is a task specification to give Codex in the research repository. It synthesizes the conversation and a fresh read-only review of the repository, manuscript, supplemental package, and EEG methods sources. No branch, tag, experiment, or manuscript change was made while preparing this handoff.

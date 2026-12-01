@@ -53,7 +53,10 @@ Primus capnography and airway pressure use 62.5 Hz, and BIS EEG uses 128 Hz.
 The filters, amplitude-only EEG QC, 10-second windows, and aggregation remain
 as specified in [METHODS.md](../../METHODS.md#channel-specific-filtering-and-resampling).
 
-Establish the strict native reference first using the verified local inventory:
+The saved strict-reference and amplitude-screened preflights are frozen at
+`04c643482531a0f24d097a4f16ceb99b2be86393`. Use that revision for exact
+replay of a saved root. For a new run, use fresh roots for both the strict
+reference and the amplitude-screened study. Start with the strict reference:
 
 ```bash
 source /home/exouser/miniforge3/etc/profile.d/conda.sh
@@ -62,7 +65,7 @@ export RAW_DIR=/media/volume/catch22/projects/aki_prediction_project/data/raw
 export AKI_VITALDB_INVENTORY=/media/volume/catch22/projects/aki_prediction_project/data/vitaldb-1.0.0.inventory.json
 export AKI_WAVEFORM_SAMPLING=harmonized-v1
 export AKI_EEG_QC_PROTOCOL=eeg-qc-v1
-export AKI_ARTIFACT_ROOT=/media/volume/catch22/data/aki_prediction_project/studies/eeg-vitaldb-native-harmonized-v1
+export AKI_ARTIFACT_ROOT=/media/volume/catch22/data/aki_prediction_project/studies/eeg-native-new-strict
 unset AKI_EEG_W4_REFERENCE
 python -B -m run_catch22 eeg-pilot
 python -B -m run_catch22 experiments --study-profile eeg --preflight-only
@@ -72,7 +75,7 @@ Then use the strict native reference for the four non-EEG waveforms in the ampli
 
 ```bash
 export AKI_EEG_W4_REFERENCE="$AKI_ARTIFACT_ROOT"
-export AKI_ARTIFACT_ROOT=/media/volume/catch22/data/aki_prediction_project/studies/eeg-vitaldb-native-amplitude-harmonized-v1
+export AKI_ARTIFACT_ROOT=/media/volume/catch22/data/aki_prediction_project/studies/eeg-native-new-amplitude
 export AKI_EEG_QC_PROTOCOL=eeg-qc-amplitude-v1
 python -B -m run_catch22 eeg-pilot
 bash experimental/eeg/run_study.sh
@@ -145,16 +148,23 @@ Bootstrap reporting indexes saved draws by configuration for confidence interval
 
 The experimental scope uses the handoff's 23 named configurations and the three cohort–outcome combinations. All 414 configurations are fit independently, including the branch-specific clinical baselines. The shared whole-operation core runs first. Fit LR, XGBoost and EBM with 50 trials, training-partition balancing, and deterministic patient-grouped 5/3/5 validation. Report 5,000 patient-clustered bootstrap draws with seed 0 from the saved outer-test predictions.
 
-The experimental manifests use `eeg_main_shared_v1` and `eeg_icu_waveform_sensitivity_v1` with the existing internal scope keys. Sidecars carry selected EEG source, QC, descriptor availability, both-branch success, immutable inputs and split provenance. The model registry selects clinical variables from the approved whitelist and waveform descriptors from the exact five groups.
+The saved amplitude-harmonized manifests use `eeg_main_shared_amplitude_harmonized_v1`
+and `eeg_icu_waveform_sensitivity_amplitude_harmonized_v1` with the existing internal scope keys. Sidecars carry selected EEG source, QC, descriptor availability, both-branch success, immutable inputs and split provenance. The model registry selects clinical variables from the approved whitelist and waveform descriptors from the exact five groups.
 
 ### Add the monitor-numeric sensitivity analysis
 
 Use the saved shared and broader ICU monitor-numeric studies with the
 clinical manuscript inputs. The manuscript command appends Table S11 and
 extends the two existing supplementary CSVs when both roots are supplied.
-Select a new output directory for the combined package.
+Select a new output directory for the combined package. The exporter reads
+predictor dictionaries from `RAW_DIR` and renders the PDF proofs with
+LibreOffice Writer. Provide `soffice` on `PATH` or set `AKI_EEG_SOFFICE`
+to its executable.
 
 ```bash
+source "$HOME/miniforge3/etc/profile.d/conda.sh"
+conda activate aki_prediction_project_vitaldb_offline
+export RAW_DIR=/media/volume/catch22/projects/aki_prediction_project/data/raw
 studies=/media/volume/catch22/data/aki_prediction_project/studies
 eeg="$studies/eeg-vitaldb-native-amplitude-harmonized-v1"
 python -B -m reporting.eeg_study \

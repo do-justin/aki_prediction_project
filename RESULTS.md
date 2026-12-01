@@ -1,10 +1,12 @@
 # Results artifacts
 
-Saved artifact layout and reporting commands. Scientific definitions are in
-[METHODS.md](METHODS.md); execution and study paths are in [README.md](README.md).
+Saved artifact layout and reporting commands. The
+[manuscript handoff](.agent/workflows/manuscript-reorientation.md) covers the
+current five-waveform package. See [METHODS.md](METHODS.md) for scientific
+definitions and [README.md](README.md) for execution and study paths.
 
-The frozen grids contain 180 main-cohort, 90 broader-ICU and 18 exploratory
-mortality configurations. The main core was fitted at revision `fcff7c7`.
+The earlier four-waveform grids contain 180 main-cohort, 90 broader-ICU and
+18 exploratory mortality configurations. The main core was fitted at revision `fcff7c7`.
 Supplementary studies reuse verified core references. The revised display
 books select balanced LR from its separate study.
 
@@ -92,12 +94,19 @@ supplementary comparison CSV.
 The retired SIM-AKI procedure mapper and tests are retained at Git tag
 `vitaldb-clinical-comparators-sim-aki-v2`. The completed v5 audit pins the
 entire shared scorer by checksum, including its historical SIM-AKI functions.
-Keep that file intact to replay the frozen v5 scores.
+The v5 protocol also hashes the linked comparator guide and evaluation code.
+Keep the recorded bytes for replay. The v5 audit and scoring were recorded at `221ca122` and
+the evaluation at `a11803e9`. Activate the `aki_prediction_project_vitaldb_offline`
+environment for this run. The guide reports recorded-EBL availability before
+heart-rate and MAP screening. The saved Surgical Apgar estimates cover
+3,150 shared and 5,002 broader ICU operations after that screening.
 
 ## Study reporting exports
 
-See the [display rebuild guide](reporting/manuscript_workspace/README.md) for
-the revised Word books and the earlier portable workspace.
+See the [EEG reporting guide](experimental/eeg/README.md#add-the-monitor-numeric-sensitivity-analysis)
+for the current Word and PDF books. The
+[portable workspace guide](reporting/manuscript_workspace/README.md) covers
+the earlier four-waveform display rebuild.
 
 The scoped paper tree contains tables, figures, reports, metadata, and a
 `manifest.json` linking exported files. The principal outputs are:

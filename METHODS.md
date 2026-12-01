@@ -19,8 +19,8 @@ waveforms and evaluated using patient-grouped model development and validation.
 
 ### Shared outer cohort
 
-Step 01 defines a shared outer cohort that is reused across supported outcomes.
-A case enters that cohort when all of the following are satisfied:
+Step 01 defines the baseline four-waveform outer cohort for all supported
+outcomes. A case enters that cohort when all of the following are satisfied:
 
 1. `opend` is present
 2. source anesthesia type is `General`
@@ -30,6 +30,15 @@ A case enters that cohort when all of the following are satisfied:
    - `SNUADC/ECG_II`, with `SNUADC/ECG_V5` substitution when needed
    - `Primus/CO2`
    - `Primus/AWP`
+
+The native five-waveform manuscript cohort also requires BIS EEG from
+`BIS/EEG1_WAV` or its deterministic fallback, `BIS/EEG2_WAV`. The
+amplitude-screened protocol allows at most 5% missing, nonfinite, or
+out-of-range EEG samples, using a raw absolute amplitude limit of 100 µV.
+BIS signal quality is descriptive metadata. All five waveform channels
+must extract successfully in both representations. See the
+[EEG runbook](experimental/eeg/README.md#amplitude-screened-eeg-rerun)
+for the native preflight and quality-control protocol.
 
 Multiple operations per patient are retained. All operations of a patient stay
 together within each outer, inner, and calibration split and each EBM internal
@@ -65,12 +74,11 @@ alone establishes outcome stability; report uncertainty and fold-level support.
 The scope selector runs before feature selection. Every family/feature set
 within a scope, outcome, and processing branch uses the same operation roster.
 Those configurations also reuse the same outcome-specific fold assignments.
-Partial waveform-feature NaNs are retained; successful extraction of every
-channel is not an additional exclusion. Extraction failures can change branch
-membership, so branch-specific manifests and their intersection are recorded.
-An operation with no successful channel-extraction record is absent from that
-branch, including its clinical-only comparator. Cross-branch differences must
-be interpreted with these denominators.
+Partial waveform-feature NaNs are retained. In the earlier four-waveform
+workflow, a branch could retain operations with successful records for a
+subset of the channels. The native EEG manuscript uses the intersection of
+operations with all five channels extracted in both branches, so its
+whole-operation and windowed configurations share a roster.
 
 ## Outcome definitions
 
@@ -273,9 +281,9 @@ forward-backward application affect the resulting filter order/response.
 | CO2 | `Primus/CO2` | 62.5 | Low-pass 8 Hz | 62.5 | 10 |
 | Airway pressure | `Primus/AWP` | 62.5 | Low-pass 12 Hz | 62.5 | 10 |
 
-In the completed four-waveform and amplitude-screened EEG studies, the original
-four signals at their channel target rates undergo
-an additional resampling step to 10 Hz for computational efficiency. Windowed
+The earlier four-waveform and legacy-rate EEG studies resample the original
+four signals from their channel target rates to 10 Hz for whole-operation
+extraction. Windowed
 extraction instead uses that channel target rate directly. The same filtered
 operative segment supplies both enabled branches.
 All rate changes use SciPy polyphase resampling with a centered low-pass FIR
@@ -288,12 +296,12 @@ duration. The final grid point can require endpoint extension beyond the last
 observed sample; extension never reads outside the cropped array. Linear extension here
 describes the resampler, separately from the Butterworth filter's edge handling.
 Same-rate resampling calls add no resampling FIR; channel-specific Butterworth
-filtering still applies. Full-series features describe this 10 Hz, band-limited
-representation, not native-resolution ECG morphology. Resampling has a defined
+filtering still applies. The legacy full-series features describe a band-limited
+10 Hz representation. Resampling has a defined
 constant-extension policy for singleton inputs; the preceding filter may reject
 signals too short for its required padding.
-The existing quality rules do not implement a separate spike/saturation detector
-or a blanket amplitude-based exclusion.
+The original four channels use the nonfinite-sample screen described above.
+The native EEG protocol adds the amplitude screen for EEG.
 
 For the native harmonized five-waveform study, whole-operation and windowed
 Catch24 use the same filtered samples at 100 Hz for ECG and PPG and 62.5 Hz for
@@ -326,15 +334,14 @@ The `windowed` branch uses:
 - nominal 5-second stride (approximately 50% overlap)
 - per-feature aggregation by mean, standard deviation, minimum, and maximum
 
-Window lengths are 1,000 samples at 100 Hz and 625 samples at 62.5 Hz. The stride
-uses integer sample counts: 500 samples at 100 Hz and 312 samples (4.992 seconds)
-at 62.5 Hz. Only complete windows are used; a terminal partial window is discarded.
+Window lengths are 1,000 samples at 100 Hz, 625 samples at 62.5 Hz, and 1,280
+samples for the 128 Hz EEG. Corresponding strides are 500, 312 (4.992 seconds),
+and 640 samples. Only complete windows are used.
 Windows with population standard deviation below `1e-6` are excluded. A channel
 with no valid windows fails extraction. PPG/ECG windows retain 100 Hz, and CO2/airway
-pressure windows retain 62.5 Hz. In the completed studies, the original four
-waveforms also differ in sampling rate between the two representations. In the
-planned harmonized study, both representations share sampling rates, while
-segmentation, aggregation, and feature counts still differ.
+pressure windows retain 62.5 Hz. The completed native harmonized study uses
+the same sampling rates in both representations. The branches differ in
+segmentation, aggregation, and feature counts.
 
 Aggregation uses float64 and sample standard deviation (`ddof=1`). A single
 valid window has missing standard deviation. Undefined descriptors in any
@@ -381,7 +388,7 @@ extraction without treating a partially appended row as a completed pair.
 
 ## Feature sets and branches
 
-The default Catch22 grid spans both `non_windowed` and `windowed` branches and
+The default four-waveform Catch22 grid spans both `non_windowed` and `windowed` branches and
 the following feature-set families:
 
 - `preop_only`
@@ -398,8 +405,10 @@ the following feature-set families:
 Two-channel waveform-only combinations are excluded from the default grid.
 The core comparisons use preoperative clinical variables alone, all four
 waveforms alone, and their combination, in that fixed presentation order.
-Whole-operation contrasts are primary. Windowed, channel and sensitivity-cohort
-analyses are exploratory.
+The native EEG manuscript uses all five waveforms for its core configurations
+and retains the original four-waveform panel for the EEG ablation. Whole-operation
+contrasts are primary. Windowed, channel, and sensitivity-cohort analyses are
+exploratory.
 
 ## Model development
 
@@ -730,10 +739,11 @@ explicit optional view. Main calibration axes span [0,1].
 
 ## Software and analysis provenance
 
-The frozen main analysis used Python 3.12, scikit-learn 1.6.1, XGBoost CPU 2.1.4,
-interpret-core 0.7.8, pycatch22 0.4.5, and Optuna 4.6.0. Exact package versions,
-code revisions, source hashes, settings, and selected-case/fold identities are
-retained with the analysis artifacts. Older completed configurations retain
+The original four-waveform main analysis used Python 3.12, scikit-learn 1.6.1,
+XGBoost CPU 2.1.4, interpret-core 0.7.8, pycatch22 0.4.5, and Optuna 4.6.0. The
+native five-waveform study used pycatch22 1.0.2 with `mask_nans=False`. Exact
+versions, revisions, source hashes, settings, and case/fold identities are
+retained with each study's artifacts. Older completed configurations retain
 their original provenance. Computational reuse requires verified compatibility;
 original fingerprints are not rewritten. Cold split preparation parallelizes
 independent cache keys while preserving candidate order and tie-breaking

@@ -2,9 +2,9 @@
 
 Postoperative AKI and ICU-admission prediction from VitalDB intraoperative
 Catch24 waveform features and preoperative clinical data. The manuscript path
-uses logistic regression, XGBoost and EBM. The completed paper grid contains
-the main AKI/ICU analyses, broader-ICU sensitivity analysis and exploratory
-mortality models.
+uses logistic regression, XGBoost and EBM. The five-waveform manuscript
+covers AKI and ICU admission. Exploratory mortality fits are in the earlier
+four-waveform studies.
 
 - [METHODS.md](METHODS.md): scientific definitions and validation protocol
 - [RESULTS.md](RESULTS.md): saved artifacts and reporting commands
@@ -56,11 +56,13 @@ The [real-data smoke test](data_preparation/README.md#real-data-smoke) uses the
 
 ## Manuscript figures and tables
 
-The [display rebuild guide](reporting/manuscript_workspace/README.md) covers the
-current Word books and the earlier portable workspace. Git tracks the rebuild
-code. Research data, author documents and generated packages are kept separately.
+Use the [EEG manuscript exporter](experimental/eeg/README.md#add-the-monitor-numeric-sensitivity-analysis)
+for the combined five-waveform package. The
+[portable workspace guide](reporting/manuscript_workspace/README.md) covers
+earlier four-waveform displays. Git tracks the rebuild code. The research
+volume holds generated packages and study artifacts.
 
-## Existing research artifacts
+## Earlier four-waveform study artifacts
 
 On this VM, study roots are under
 `/media/volume/catch22/data/aki_prediction_project/studies/`:

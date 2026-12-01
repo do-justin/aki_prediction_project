@@ -28,7 +28,8 @@ trigger: always_on
 
 ## 4. Leakage prevention
 
-- The grouped split is created once in Step 03 and reused downstream.
+- Step 03 records the outcome-specific patient-grouped holdout splits.
+  Nested cross-validation uses separate cached outer, tuning, and calibration folds.
 - Learned preprocessing, HPO, calibration, and threshold selection must be fit
   on training data only.
 - Reporting must consume saved artifacts and must not silently refit anything.
